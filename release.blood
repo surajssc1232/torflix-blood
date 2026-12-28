@@ -1,0 +1,296 @@
+/// Reading release names: quality, codec, languages, size, episodes, packs.
+///
+/// The parsers follow MovieBox-Tui (https://github.com/mesamirh/MovieBox-Tui),
+/// Copyright (c) 2026 MovieBox Contributors, MIT license.
+namespace torflix
+
+const GIB: f64 = 1073741824.0
+const MIB: f64 = 1048576.0
+
+/// The first run of four digits that reads as a year.
+pub fn extract_year(raw: str) -> str {
+    let b = std.bytes.of_str(raw)
+    let i: u64 = 0
+    while i + 4 <= b.len() {
+        if (b[i] == '1' || b[i] == '2') && is_digit(b[i + 1]) && is_digit(b[i + 2]) && is_digit(b[i + 3]) { return raw[i..i + 4] }
+        i += 1
+    }
+    ""
+}
+
+priv fn has_word(ws: Vec<str>, w: str) -> bool { ws.any { x => x == w } }
+
+priv fn any_word(ws: Vec<str>, names: [str]) -> bool {
+    for n in names {
+        if has_word(ws, n) { return true }
+    }
+    false
+}
+
+priv fn any_part(s: str, parts: [str]) -> bool {
+    for p in parts {
+        if has(s, p) { return true }
+    }
+    false
+}
+
+/// "2160p", "1080p", "720p", "480p", or "" when the name doesn't say.
+pub fn parse_quality(text: str) -> str {
+    let up = std.text.upper(text)
+    let ws = words(up)
+    if has(up, "2160P") || any_word(ws, ["4K", "UHD"]) { return "2160p" }
+    if has(up, "1080P") || has_word(ws, "FHD") { return "1080p" }
+    if has(up, "720P") || has_word(ws, "HD") { return "720p" }
+    if any_part(up, ["480P", "576P"]) || has_word(ws, "SD") { return "480p" }
+    ""
+}
+
+pub fn parse_codec(text: str) -> str {
+    let up = std.text.upper(text)
+    if any_part(up, ["HEVC", "X265", "H.265", "H265"]) { return "HEVC" }
+    if any_part(up, ["X264", "H.264", "H264", "AVC"]) { return "x264" }
+    if has(up, "AV1") { return "AV1" }
+    ""
+}
+
+const LANGUAGES: [(str, str); 24] = [
+    ("ENGLISH", "English"), ("ENG", "English"), ("HINDI", "Hindi"), ("HIN", "Hindi"),
+    ("TAMIL", "Tamil"), ("TELUGU", "Telugu"), ("MALAYALAM", "Malayalam"), ("KANNADA", "Kannada"),
+    ("BENGALI", "Bengali"), ("MARATHI", "Marathi"), ("PUNJABI", "Punjabi"), ("URDU", "Urdu"),
+    ("SPANISH", "Spanish"), ("LATINO", "Spanish"), ("FRENCH", "French"), ("GERMAN", "German"),
+    ("ITALIAN", "Italian"), ("PORTUGUESE", "Portuguese"), ("RUSSIAN", "Russian"), ("JAPANESE", "Japanese"),
+    ("KOREAN", "Korean"), ("CHINESE", "Chinese"), ("DUAL", "Dual audio"), ("MULTI", "Multi audio"),
+]
+
+/// Audio languages named in a release. Whole words only, so "LENGTH" isn't
+/// English and "SHINING" isn't Hindi.
+pub fn parse_audio_tracks(text: str) -> str {
+    let ws = words(std.text.upper(text))
+    let langs: Vec<str> = []
+    for (needle, label) in LANGUAGES {
+        if has_word(ws, needle) && !has_word(langs, label) { langs.push(label.clone()) }
+    }
+    join(langs, " + ")
+}
+
+priv fn trim_size_token(p: str) -> str {
+    let b = std.bytes.of_str(p)
+    let from: u64 = 0
+    let to = b.len()
+    while from < to && !(is_alnum(b[from]) || b[from] == '.') { from += 1 }
+    while to > from && !(is_alnum(b[to - 1]) || b[to - 1] == '.') { to -= 1 }
+    if p.is_char_boundary(from) && p.is_char_boundary(to) { p[from..to] } else { "" }
+}
+
+pub fn parse_size(text: str) -> Option<u64> {
+    let lower = std.text.lower(text)
+    // Also split on ':' and '|' so "Size:1.5GB" parses.
+    let parts = std.text.split_whitespace(std.text.replace(std.text.replace(lower, ":", " "), "|", " "))
+    for i in 0..parts.len() {
+        let clean = trim_size_token(parts[i])
+        if to_f64(clean) is .Some(n) {
+            if i + 1 < parts.len() {
+                let unit = trim_size_token(parts[i + 1])
+                if unit == "gb" || unit == "gib" { return .Some((n * GIB).to_u64()) }
+                if unit == "mb" || unit == "mib" { return .Some((n * MIB).to_u64()) }
+            }
+        }
+        for (suffix, mult) in [("gib", GIB), ("gb", GIB), ("mib", MIB), ("mb", MIB)] {
+            if before_suffix(clean, suffix) is .Some(head) {
+                if to_f64(head) is .Some(n) { return .Some((n * mult).to_u64()) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn digits_end(b: Vec<u8>, from: u64) -> u64 {
+    let i = from
+    while i < b.len() && is_digit(b[i]) { i += 1 }
+    i
+}
+
+priv fn number_from(s: str, from: u64) -> Option<u64> {
+    let b = std.bytes.of_str(s)
+    let i = from
+    while i < b.len() && b[i] == ' ' { i += 1 }
+    to_u64(s[i..digits_end(b, i)])
+}
+
+/// Finds `S01E02`, `1x02`, or "Season 1 Episode 2" in a release name.
+pub fn parse_season_episode(text: str) -> Option<(u64, u64)> {
+    let b = std.bytes.of_str(text)
+    let n = b.len()
+    for i in 0..n {
+        if (b[i] == 'S' || b[i] == 's') && i + 1 < n && is_digit(b[i + 1]) && (i == 0 || !is_alnum(b[i - 1])) {
+            let s_end = digits_end(b, i + 1)
+            if s_end - i <= 4 {
+                let e = s_end
+                while e < n && (b[e] == '.' || b[e] == ' ' || b[e] == '_' || b[e] == '-') { e += 1 }
+                if e + 1 < n && (b[e] == 'E' || b[e] == 'e') && is_digit(b[e + 1]) {
+                    let e_end = digits_end(b, e + 1)
+                    if e_end - e <= 5 {
+                        return .Some((to_u64(text[i + 1..s_end]) ?? 0, to_u64(text[e + 1..e_end]) ?? 0))
+                    }
+                }
+            }
+        }
+        if (b[i] == 'x' || b[i] == 'X') && i > 0 && is_digit(b[i - 1]) && i + 1 < n && is_digit(b[i + 1]) {
+            let s_start = i - 1
+            while s_start > 0 && is_digit(b[s_start - 1]) { s_start -= 1 }
+            if s_start == 0 || !is_alnum(b[s_start - 1]) {
+                let e_end = digits_end(b, i + 1)
+                if i - s_start <= 3 && e_end - i <= 5 {
+                    let s = to_u64(text[s_start..i]) ?? 0
+                    let e = to_u64(text[i + 1..e_end]) ?? 0
+                    if s > 0 && s < 100 && e > 0 { return .Some((s, e)) }
+                }
+            }
+        }
+    }
+    let up = std.text.upper(text)
+    let .Some(at) = find_in(up, "EPISODE ") else { return .None }
+    let .Some(e) = number_from(up, at + 8) else { return .None }
+    let .Some(sat) = find_in(up, "SEASON ") else { return .Some((1, e)) }
+    .Some((number_from(up, sat + 7) ?? 1, e))
+}
+
+/// The seasons a pack holds, as inclusive ranges: "S01-S04" is `[(1, 4)]`.
+/// Empty for a "Complete Series" that names none, which holds them all.
+/// `.None` if `release` isn't a pack.
+pub fn pack_seasons(release: str) -> Option<Vec<(u64, u64)>> {
+    if parse_season_episode(release).is_some() { return .None }
+    let ws = words(std.text.lower(release))
+    let covered: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < ws.len() {
+        let first: u64 = 0
+        let next = i + 1
+        if season_tag(ws, i) is .Some(n) {
+            first = n
+        } else if (ws[i] == "season" || ws[i] == "seasons") && season_num(ws, i + 1).is_some() {
+            first = season_num(ws, i + 1) ?? 0
+            next = i + 2
+        } else {
+            i += 1
+            continue
+        }
+        // The separator is gone, so "S01-S04", "S01-04" and "Season 1-4" all
+        // leave a second, larger number right behind the first.
+        let end = first
+        i = next
+        if season_either(ws, next) is .Some(last) {
+            if last > first {
+                end = last
+                i = next + 1
+            }
+        }
+        // "Season 1 2 3 4": a run of the seasons that follow.
+        while season_either(ws, i) is .Some(n) {
+            if n != end + 1 { break }
+            end = n
+            i += 1
+        }
+        covered.push((first, end))
+    }
+    if covered.is_empty() && !has_word(ws, "complete") { return .None }
+    .Some(covered)
+}
+
+priv fn season_num(ws: Vec<str>, i: u64) -> Option<u64> {
+    if i >= ws.len() || ws[i].len() > 2 { return .None }
+    to_u64(ws[i])
+}
+
+priv fn season_tag(ws: Vec<str>, i: u64) -> Option<u64> {
+    if i >= ws.len() || !ws[i].starts_with("s") || ws[i].len() > 3 { return .None }
+    to_u64(ws[i][1..])
+}
+
+priv fn season_either(ws: Vec<str>, i: u64) -> Option<u64> {
+    if season_tag(ws, i) is .Some(n) { return .Some(n) }
+    season_num(ws, i)
+}
+
+/// Is `release` a pack that holds all of season `season`?
+pub fn is_season_pack(release: str, season: u64) -> bool {
+    let .Some(held) = pack_seasons(release) else { return false }
+    held.is_empty() || held.any { r => season >= r.0 && season <= r.1 }
+}
+
+/// An episode to find in a batch of many.
+@derive(Copy, Eq)
+pub struct Want {
+    pub season: u64
+    pub episode: u64
+    /// What files that name no season call it: its place in the whole show, or
+    /// in the season when the batch holds just that one.
+    pub number: u64
+}
+
+/// A run of episodes in a batch's name: "001-192", "0542~0617". Years don't count.
+pub fn episode_range(release: str) -> Option<(u64, u64)> {
+    let b = std.bytes.of_str(release)
+    let i: u64 = 0
+    while i < b.len() {
+        if !is_digit(b[i]) { i += 1; continue }
+        let from = i
+        i = digits_end(b, from)
+        if i - from < 2 || i - from > 4 || (from > 0 && is_alnum(b[from - 1])) { continue }
+        let j = i
+        while j < b.len() && b[j] == ' ' { j += 1 }
+        if j >= b.len() || (b[j] != '-' && b[j] != '~') { continue }
+        j += 1
+        while j < b.len() && b[j] == ' ' { j += 1 }
+        let end = digits_end(b, j)
+        if end - j < 2 || end - j > 4 || (end < b.len() && is_alnum(b[end])) { continue }
+        let first = to_u64(release[from..i]) ?? 0
+        let last = to_u64(release[j..end]) ?? 0
+        if last > first && !(first >= 1900 && last <= 2100) { return .Some((first, last)) }
+    }
+    .None
+}
+
+/// The episode a file names without a season: "218 - Title", "Show - 218 (1080p)",
+/// "Show Episode 218".
+priv fn file_number(name: str) -> Option<u64> {
+    let low = std.text.lower(name)
+    let b = std.bytes.of_str(low)
+    let starts: Vec<u64> = [0]
+    if find_in(low, " - ") is .Some(at) { starts.push(at + 3) }
+    if find_in(low, "episode ") is .Some(at) { starts.push(at + 8) }
+    for from in starts {
+        let end = digits_end(b, from)
+        if end == from || end - from > 4 { continue }
+        if end < b.len() && is_alnum(b[end]) && b[end] != 'v' { continue }
+        return to_u64(low[from..end])
+    }
+    .None
+}
+
+/// Which video of a batch is the wanted episode. `.None` when no file says so:
+/// a guess would play the wrong one.
+pub fn episode_file(files: Vec<TorrentFile>, want: Want) -> Option<u64> {
+    for i in 0..files.len() {
+        if !is_video(files[i].name) { continue }
+        if parse_season_episode(leaf(files[i].name)) is .Some(p) { if p.0 == want.season && p.1 == want.episode { return .Some(i) } }
+    }
+    for i in 0..files.len() {
+        let name = leaf(files[i].name)
+        if !is_video(name) || parse_season_episode(name).is_some() { continue }
+        if file_number(bare_release(name)) is .Some(n) { if n == want.number { return .Some(i) } }
+    }
+    .None
+}
+
+/// The broad source a release was made from. A subtitle is timed to one of
+/// these; cam and telesync copies never match a real release.
+pub fn release_family(text: str) -> str {
+    let ws = words(std.text.lower(text))
+    if any_word(ws, ["cam", "camrip", "hdcam", "ts", "telesync", "hdts", "tc", "telecine", "scr", "screener", "dvdscr", "bdscr", "r5", "workprint"]) { return "prerelease" }
+    if any_word(ws, ["bluray", "blu", "bdrip", "brrip", "bdremux", "remux", "bd"]) { return "bluray" }
+    if any_word(ws, ["web", "webdl", "webrip", "amzn", "nf", "dsnp", "hmax", "atvp"]) { return "web" }
+    if any_word(ws, ["hdtv", "pdtv", "tvrip", "dsr"]) { return "hdtv" }
+    if any_word(ws, ["dvdrip", "dvd", "dvd5", "dvd9"]) { return "dvd" }
+    ""
+}

@@ -1,0 +1,337 @@
+namespace torflix
+
+const TORRENTIO: str = r#"{"streams":[
+ {"name":"Torrentio\n4k","title":"Breaking Bad (2008) S01 (2160p AMZN WEB-DL H265 SDR DDP 5.1 English - HONE)\nBreaking Bad (2008) S01E01 (2160p AMZN WEB-DL H265 SDR DDP 5.1 English - HONE).mkv\n👤 83 💾 6.27 GB ⚙️ ThePirateBay","infoHash":"F0FD1CAD0E24B69FF6AAADB9DF40C50286327188","fileIdx":0,"behaviorHints":{"filename":"Breaking Bad (2008) S01E01.mkv"}},
+ {"name":"Torrentio\n1080p","title":"Breaking.Bad.S01E02.1080p.BluRay.x264-DEMAND\n👤 500 💾 1.2 GB ⚙️ 1337x","infoHash":"0123456789abcdef0123456789abcdef01234567","fileIdx":"3","sources":["tracker:udp://tracker.example:1337/announce","dht:0123"]},
+ {"name":"Direct","title":"Some upload 720p","url":"https://cdn.example/v.mp4","behaviorHints":{"proxyHeaders":{"request":{"Referer":"https://example.org"}}}},
+ {"name":"Junk","title":"neither a url nor a hash"},
+ {"name":"BadHash","infoHash":"nothex!","title":"x"}
+]}"#
+
+priv fn torrentio(season: u64, episode: u64) -> Vec<Stream> { streams_from("Torrentio", parse_json(TORRENTIO), season, episode) }
+
+priv fn ids(ts: Vec<Title>) -> str {
+    let out: Vec<str> = []
+    for t in ts { out.push(t.id.clone()) }
+    join(out, " ")
+}
+
+priv fn releases(ss: Vec<Stream>) -> str {
+    let out: Vec<str> = []
+    for s in ss { out.push(s.release.clone()) }
+    join(out, "|")
+}
+
+test "torrentio stream fields" {
+    let s = torrentio(1, 1)
+    assert s.len() == 2
+    assert s[0].info_hash == "f0fd1cad0e24b69ff6aaadb9df40c50286327188"
+    assert (s[0].file_idx ?? 9) == 0
+    assert s[0].release == "Breaking Bad (2008) S01 (2160p AMZN WEB-DL H265 SDR DDP 5.1 English - HONE)"
+    assert s[0].quality == "2160p" && s[0].codec == "HEVC" && s[0].languages == "English"
+    assert (s[0].seeders ?? 0) == 83
+    assert s[0].origin == "ThePirateBay"
+    assert s[0].size > 6700000000 && s[0].size < 6800000000
+    assert s[0].target().starts_with("magnet:?xt=urn:btih:f0fd1cad")
+    assert s[1].url == "https://cdn.example/v.mp4" && s[1].quality == "720p"
+    assert s[1].headers.len() == 1 && s[1].headers[0].1 == "https://example.org"
+}
+
+test "a movie keeps everything, string file indexes and trackers read" {
+    let s = torrentio(0, 0)
+    assert s.len() == 3
+    assert (s[1].file_idx ?? 0) == 3
+    assert s[1].origin == "1337x"
+    assert has(s[1].target(), "&tr=udp://tracker.example:1337/announce") && !has(s[1].target(), "dht:")
+}
+
+test "ranking: most seeded first" {
+    let s = torrentio(0, 0)
+    let dead = s[0].clone()
+    dead.seeders = .Some(1)
+    dead.info_hash = "ffffffffffffffffffffffffffffffffffffffff"
+    let remux = s[1].clone()
+    remux.size = 40 * 1073741824
+    remux.seeders = .Some(900)
+    remux.info_hash = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    s.push(dead)
+    s.push(remux)
+    s.push(s[0].clone())
+    rank_streams(mut s)
+    assert s.len() == 5
+    for i in 1..s.len() { assert (s[i - 1].seeders ?? 0) >= (s[i].seeders ?? 0) }
+    assert (s[0].seeders ?? 0) == 900
+    assert (s[3].seeders ?? 0) == 1 && s[4].seeders.is_none()
+}
+
+test "a site's real pack size beats an addon's estimate" {
+    let est = Stream { info_hash: "aa", release: "Show S01 1080p", size: 8, size_estimated: true }
+    let real = Stream { info_hash: "aa", release: "Show.S01.1080p.WEB", size: 9, seeders: .Some(40) }
+    let list: Vec<Stream> = [est, real]
+    rank_streams(mut list)
+    assert list.len() == 1 && list[0].size == 9 && !list[0].size_estimated && (list[0].seeders ?? 0) == 40
+}
+
+test "seasons from cinemeta videos" {
+    let d = details_from(parse_json(r#"{"meta":{"id":"tt0903747","type":"series","name":"Breaking Bad","releaseInfo":"2008–2013",
+        "genres":["Drama","Crime"],"director":null,"cast":"Bryan Cranston, Aaron Paul","videos":[
+        {"season":1,"episode":2,"name":"Cat's in the Bag..."},{"season":1,"episode":1,"name":"Pilot"},
+        {"season":0,"episode":1,"name":"Special"},{"season":"2","number":1,"title":"Seven Thirty-Seven"},
+        {"season":1,"episode":1,"name":"Pilot (dupe)"}]}}"#))?
+    assert d.title.is_series() && d.title.years == "2008-2013"
+    assert join(d.cast, "|") == "Bryan Cranston|Aaron Paul"
+    assert d.seasons.len() == 3
+    assert d.seasons[0].number == 1 && d.seasons[1].number == 2 && d.seasons[2].number == 0
+    assert d.seasons[0].episodes.len() == 2 && d.seasons[0].episodes[0].title == "Pilot"
+    assert d.seasons[1].episodes[0].title == "Seven Thirty-Seven"
+}
+
+test "catalog items parse leniently" {
+    let t = titles_from(parse_json(r#"{"metas":[{"id":"tt1375666","type":"movie","name":"Inception","releaseInfo":2010,"imdbRating":8.8},
+        {"type":"movie","name":"missing id"},{"id":"tt0903747","type":"series","name":"Breaking Bad","releaseInfo":"2008-2013","genres":"Drama, Crime"}]}"#))
+    assert ids(t) == "tt1375666 tt0903747"
+    assert t[0].label() == "Inception (2010)" && t[0].imdb == "8.8"
+    assert t[1].is_series() && join(t[1].genres, "|") == "Drama|Crime"
+}
+
+priv fn film(id: str, name: str, year: str) -> Title { Title { id: id.clone(), name: name.clone(), years: year.clone() } }
+
+test "search results: exact titles first, movies and series interleaved" {
+    let items: Vec<Title> = [film("a", "El Camino", ""), film("b", "Breaking Bad", ""), film("c", "The Bad News Bears in Breaking Training", ""),
+        film("d", "Breaking Bad: Original Minisodes", ""), film("e", "Ismo: Breaking Bad English", "")]
+    rank_by_title("  breaking  BAD ", mut items)
+    assert ids(items) == "b d e a c"
+    assert ids(interleave([film("m1", "", ""), film("m2", "", ""), film("m3", "", "")], [film("s1", "", "")])) == "m1 s1 m2 m3"
+}
+
+test "manifests map to capabilities" {
+    let a = Addon.from_manifest("https://torrentio.strem.fun/manifest.json", parse_json(r#"{"name":"Torrentio","resources":[{"name":"stream","types":["movie"]}]}"#))?
+    assert a.capabilities() == "streams"
+    let c = Addon.from_manifest(CINEMETA, parse_json(r#"{"name":"Cinemeta","resources":["catalog",{"name":"meta"}],"catalogs":[{"id":"top"}]}"#))?
+    assert c.capabilities() == "catalog · meta" && c.is_core()
+    let list: Vec<Addon> = [Addon.opensubtitles()]
+    ensure_core(mut list)
+    list[0].enabled = false
+    ensure_core(mut list)
+    assert list.len() == 2 && list[0].is_core() && list[0].enabled
+}
+
+test "manifest urls normalize" {
+    assert normalize_manifest_url("torrentio.strem.fun") == "https://torrentio.strem.fun/manifest.json"
+    assert normalize_manifest_url("stremio://torrentio.strem.fun/manifest.json") == "https://torrentio.strem.fun/manifest.json"
+    assert normalize_manifest_url("https://x.io/conf=abc/") == "https://x.io/conf=abc/manifest.json"
+    assert base_url("https://x.io/conf=abc/manifest.json") == "https://x.io/conf=abc"
+    assert video_id("movie", "tt1", 0, 0) == "tt1"
+    assert video_id("series", "tt1", 2, 5) == "tt1:2:5"
+}
+
+priv fn sub_ids(subs: Vec<Subtitle>, release: str) -> str {
+    let out: Vec<str> = []
+    for s in rank_subtitles(subs, "eng", release) { out.push(s.id.clone()) }
+    join(out, " ")
+}
+
+test "subtitles rank by how likely they are in sync" {
+    let subs = subtitles_from(parse_json(r#"{"subtitles":[
+        {"id":"cam","url":"https://s/1","lang":"eng","releaseGroup":"LKRG","movieReleaseName":"Inception.2010.CAM.Xvid-LKRG","releaseFormat":"Cam","fpsMilli":25000},
+        {"id":"spa","url":"https://s/2","lang":"spa","releaseGroup":"SPARKS","releaseFormat":"BluRay","fpsMilli":23976},
+        {"id":"pal","url":"https://s/3","lang":"eng","movieReleaseName":"Inception.2010.BRRip.XviD","fpsMilli":25000},
+        {"id":"other","url":"https://s/4","lang":"eng","releaseGroup":"OTHER","movieReleaseName":"Inception.2010.BDRip.x264-OTHER","fpsMilli":23976},
+        {"id":"sparks","url":"https://s/5","lang":"eng","releaseGroup":"SPARKS","movieReleaseName":"Inception.2010.BluRay.x264-SPARKS","releaseFormat":"BluRay","fpsMilli":23976},
+        {"id":"web","url":"https://s/6","lang":"eng","movieReleaseName":"Inception.2010.1080p.WEB-DL","fpsMilli":"23976"}]}"#))
+    assert sub_ids(subs, "Inception.2010.1080p.BluRay.x264-SPARKS") == "sparks other pal web cam"
+    assert sub_ids(subs, "Inception.2010.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb") == "web other sparks pal cam"
+    assert sub_ids(subs, "Inception.2010.HDCAM-LKRG") == "cam pal other sparks web"
+    assert sub_ids(subs, "") == "pal other sparks web cam"
+    assert rank_subtitles(subs, "off", "").is_empty() && rank_subtitles(subs, "jpn", "").is_empty()
+}
+
+priv fn hit(title: str, c: str, seeders: u64) -> Hit {
+    Hit { title: title.clone(), magnet: build_magnet(std.text.repeat(c, 40), title), size: 700000000, seeders, indexer: "Knaben" }
+}
+
+const OFFICE: str = "2005-2013"
+
+test "site results become an episode's streams" {
+    let t = Title { id: "tt1", kind: "series", name: "The Office", years: OFFICE }
+    let hits: Vec<Hit> = [hit("The.Office.US.S01E03.720p.WEB", "a", 50), hit("The Office S01E04 1080p", "b", 90), hit("The.Office.S01.Complete.1080p", "c", 200),
+        hit("Parks and Recreation S01E03 1080p", "d", 80), Hit { title: "The Office S01E03 480p", link: "https://x/t.torrent" },
+        hit("The.Office.S01E03.1080p.BluRay.x264", "f", 20), hit("The Office Movers S01E03 Pop-Up 1080p AMZN WEB", "1", 30),
+        hit("The.Office.2024.S01E03.480p.x264-RUBiK", "2", 30), hit("At.The.Office.Microwave.S01E03.720p.HEVC.x265", "3", 30),
+        hit("Joe and Davids Magical Sitcom Tour S01E03 The Office", "4", 30)]
+    assert releases(streams_from_hits(hits, t, 1, 3)) == "The.Office.US.S01E03.720p.WEB|The.Office.S01E03.1080p.BluRay.x264"
+    let packs: Vec<Hit> = [hit("The.Office.US.S02.1080p.WEB", "a", 50), hit("The Office S02E04 1080p", "b", 90), hit("The Office S01-S09 Complete 720p", "c", 40),
+        hit("The.Office.S03.1080p", "d", 80), hit("The Office Movers S02 1080p", "e", 30)]
+    assert releases(streams_from_hits(packs, t, 2, 0)) == "The.Office.US.S02.1080p.WEB|The Office S01-S09 Complete 720p"
+    assert indexer_query(t, 1, 3) == "The Office S01E03"
+    assert indexer_query(film("x", "Inception", "2010"), 0, 0) == "Inception 2010"
+}
+
+test "movie results need the title then the year" {
+    let hits: Vec<Hit> = [hit("Inception.2010.1080p.BluRay", "a", 30), hit("Inception 2011 720p", "b", 30), hit("Inception Behind the Scenes 2010", "c", 30),
+        hit("Inception 1999 VHS", "d", 30), hit("Inception 1080p no year", "e", 30)]
+    assert releases(streams_from_hits(hits, film("x", "Inception", "2010"), 0, 0)) == "Inception.2010.1080p.BluRay|Inception 2011 720p"
+    assert title_matches("Grey's Anatomy S02E01", "Grey's Anatomy", "2005", true)
+    assert title_matches("The.Office.2005.S01E03.720p", "The Office", OFFICE, true)
+    assert !title_matches("The.Office.1080p.WEB", "The Office", OFFICE, true)
+    assert !title_matches("The Office", "The Office", "2005", true)
+}
+
+priv fn season_of(n: u64, count: u64) -> Season {
+    let eps: Vec<Episode> = []
+    for i in 1..count + 1 { eps.push(Episode { season: n, number: i }) }
+    Season { number: n, episodes: eps }
+}
+
+priv fn pack_of(release: str, size: u64) -> Stream { Stream { info_hash: "abc$release", file_idx: .Some(0), release: release.clone(), size } }
+
+test "an addon pack's size is one episode times the episodes held" {
+    let seasons: Vec<Season> = [season_of(1, 8), season_of(2, 10), season_of(3, 6), season_of(0, 2)]
+    let packs = season_packs([pack_of("Show S01 1080p", 1), pack_of("Show Season 1-2 720p", 1), pack_of("Show Complete Series", 1), pack_of("Show S01 x265", 0), pack_of("Show S01E01", 1)], 1, seasons)
+    assert packs.len() == 4
+    assert packs[0].size == 8 && packs[1].size == 18 && packs[2].size == 24
+    assert packs[3].size == 0 && !packs[3].size_estimated
+    assert packs[0].file_idx.is_none()
+}
+
+priv fn after(seasons: Vec<Season>, s: u64, e: u64) -> str {
+    match next_episode(seasons, s, e, "2026-12-10") { .Some(x) => x.tag(), .None => "none" }
+}
+
+test "next episode rolls into the next season but not the future" {
+    let two = season_of(2, 3)
+    two.episodes[0].released = "2025-03-01T00:00:00.000Z"
+    two.episodes[1].released = "2026-12-10T00:00:00.000Z"
+    two.episodes[2].released = "2027-01-07T00:00:00.000Z"
+    let all: Vec<Season> = [season_of(1, 3), two, season_of(0, 1)]
+    assert after(all, 1, 1) == "S01E02"
+    assert after(all, 1, 3) == "S02E01"
+    assert after(all, 2, 1) == "S02E02"
+    assert after(all, 2, 2) == "none"
+    assert after(all, 2, 3) == "none"
+    assert after(all, 0, 1) == "none"
+}
+
+test "the next stream stays with the pack, then the quality" {
+    let best = Stream { info_hash: "a", release: "best", quality: "2160p" }
+    let quality = Stream { info_hash: "b", release: "same", quality: "1080p" }
+    let blind = Stream { info_hash: "c", release: "blind", quality: "720p" }
+    let pack = Stream { info_hash: "c", release: "pack", quality: "720p", file_idx: .Some(1) }
+    let none = Stream { release: "none" }
+    assert (pick_next_stream([best.clone(), quality.clone(), pack], "C", "720p") ?? none).release == "pack"
+    assert (pick_next_stream([best.clone(), blind, quality.clone()], "c", "1080p") ?? none).release == "same"
+    assert (pick_next_stream([best, quality], "", "480p") ?? none).release == "best"
+    assert pick_next_stream([], "", "").is_none()
+}
+
+test "letterboxd pages" {
+    let r = parse_rating(r#"{"ratingCount":1850420,"bestRating":5,"ratingValue": 4.37}"#)
+    assert fixed(r.score, 2) == "4.37" && r.votes == 1850420
+    assert parse_rating("<html>no ratings yet</html>").score == 0.0
+    let html = r#"<div data-item-name="Black Bag (2025)" data-item-slug="black-bag-2025"></div><div data-item-name="Grey&#039;s &amp; Co" data-item-slug="greys"></div>
+        <div data-item-name="Black Bag (2025)" data-item-slug="black-bag-2025"></div><a href="/u/watchlist/page/2/">2</a><a href="/u/watchlist/page/14/">14</a>"#
+    let w = parse_watchlist(html)
+    assert ids(w) == "lb:black-bag-2025 lb:greys"
+    assert w[0].name == "Black Bag" && w[0].years == "2025" && w[1].name == "Grey's & Co" && w[1].years == ""
+    assert watchlist_pages(html) == 14 && watchlist_pages("") == 1
+}
+
+priv fn match_id(rs: Vec<Title>, name: str, year: str) -> str { (pick_match(rs, name, year) ?? film("none", "", "")).id }
+
+test "the year decides between films of the same name" {
+    let rs: Vec<Title> = [film("a", "Carrie", "1976"), film("b", "Carrie", "2013"), film("c", "Carrie Pilby", "2016")]
+    assert match_id(rs, "Carrie", "2013") == "b"
+    assert match_id(rs, "Carrie", "1976") == "a"
+    assert match_id(rs, "Carrie", "2014") == "b"
+    assert match_id(rs, "Carrie", "") == "a"
+    assert match_id([film("t", "The Thing from Another World", "1951")], "The Thing", "1982") == "t"
+    assert match_id([], "x", "2020") == "none"
+}
+
+test "site replies parse" {
+    let a = parse_apibay(parse_json(r#"[{"name":"Big Buck Bunny","info_hash":"AA","seeders":"12","leechers":"3","size":"1024"},{"name":"No results returned","info_hash":"0000000000000000000000000000000000000000"}]"#))
+    assert a.len() == 1 && a[0].seeders == 12 && a[0].size == 1024 && a[0].magnet.starts_with("magnet:?xt=urn:btih:AA&dn=Big%20Buck%20Bunny")
+    let k = parse_knaben(parse_json(r#"{"hits":[{"title":"X","hash":"bb","seeders":5,"peers":2,"bytes":77,"magnetUrl":null}]}"#))
+    assert k.len() == 1 && k[0].size == 77 && k[0].leechers == 2
+    let n = parse_nyaa("<rss><item><title>A &amp; B</title><nyaa:infoHash>cc</nyaa:infoHash><nyaa:seeders>9</nyaa:seeders><nyaa:size>1.5 GiB</nyaa:size></item></rss>")
+    assert n.len() == 1 && n[0].title == "A & B" && n[0].size == 1610612736 && n[0].seeders == 9
+    let x = parse_1337x("<a href=\"/torrent/123/Show-S01/\">Show S01</a><td class=\"coll-2 seeds\">44</td><td class=\"coll-3 leeches\">4</td>")
+    assert x.len() == 1 && x[0].seeders == 44 && x[0].link == "https://1337x.to/torrent/123/Show%20S01/"
+    merge_hits(mut a, [Hit { title: "big buck bunny", seeders: 1 }, Hit { title: "Other", seeders: 99 }])
+    assert a.len() == 2 && a[0].title == "Other"
+}
+
+test "links tell a torrent download from a page" {
+    assert url_kind("https://nyaa.si/download/1234.torrent") == LinkKind.Torrent
+    assert url_kind("http://localhost:9696/12/download?apikey=x&link=y") == LinkKind.Torrent
+    assert url_kind("http://127.0.0.1:9117/dl/1337x/?jackett_apikey=x&path=y") == LinkKind.Torrent
+    assert url_kind("https://example.org/Show.S01.TORRENT?x=1") == LinkKind.Torrent
+    assert url_kind("https://1337x.to/torrent/123/Show-S01/") == LinkKind.Page
+    assert target_kind("magnet:?xt=urn:btih:abc") == LinkKind.Magnet
+    assert target_kind("/home/me/a.torrent") == LinkKind.File
+}
+
+test "where Letterboxd keeps a film" {
+    assert join(film_slugs("Dune: Part Two", "2024"), " ") == "dune-part-two-2024 dune-part-two"
+    assert join(film_slugs("Don't Look Up", "2021"), " ") == "dont-look-up-2021 dont-look-up"
+    assert join(film_slugs("WALL·E", ""), " ") == "walle"
+    assert join(film_slugs("Amélie & Co.", ""), " ") == "amelie-co"
+    assert film_slugs("千と千尋", "2001").is_empty()
+}
+
+test "catalog text loses its HTML escapes" {
+    let t = titles_from(parse_json(r#"{"metas":[{"id":"tt1","name":"Ocean&apos;s Eleven","description":"Tom &amp; co"}]}"#))
+    assert t[0].name == "Ocean's Eleven" && t[0].about == "Tom & co"
+}
+
+test "rotten tomatoes pages" {
+    let html = r#"<script>{"aggregateRating":{"@type":"AggregateRating","ratingCount":228,"ratingValue":"65","reviewCount":228},"dateCreated":"2003-11-07"}</script>"#
+    assert parse_tomatoes(html) == 65 && parse_tomatoes("<html></html>") == -1 && parse_tomatoes(r#""aggregateRating":{"ratingValue":""}"#) == -1
+    assert tomato_year(html, "2003") && tomato_year(html, "2004") && !tomato_year(html, "2010") && !tomato_year(html, "") && !tomato_year("", "2003")
+    let pages = tomato_pages("{\"results\":{\"bindings\":[{\"i\":{\"value\" : \"tt1\"},\"r\":{\"value\" : \"tv/the_bear\"}},{\"i\":{\"value\":\"tt2\"},\"r\":{\"value\":\"m/up\"}}]}}")
+    assert pages.len() == 2 && (pages.get("tt1") ?? "") == "tv/the_bear" && (pages.get("tt2") ?? "") == "m/up"
+    assert join(tomato_guesses(film("a", "Schindler's List", "1993")), " ") == "m/schindlers_list_1993 m/schindlers_list"
+    let own = r#"{"audienceScore":{"averageRating":"4.4","scorePercent":"91%","title":"Popcornmeter"},"criticsScore":{"scorePercent":"86%"}}"#
+    assert parse_audience(own) == 91 && parse_audience(html) == -1
+    assert parse_audience(r#"{"audienceScore":{"title":"Popcornmeter"},"criticsScore":{"scorePercent":"86%"}}"#) == -1
+    // Files saved before the audience was read are read again.
+    let old: Tomato = std.json.decode(r#"{"percent":65,"at":1}"#)?
+    assert old.percent == 65 && old.audience == -2
+}
+
+test "releases are matched past group tags, accents and site names" {
+    let show = Title { id: "tt38754770", kind: "series", name: "False Memory", years: "2026" }
+    let names = ["[ToonsHub] False Memory S01E02 2160p BSITE WEB-DL AAC2.0 HDR10 H.265 (Jiyi Guanli Ju, Multi-Subs)", "[SubsWhen] False Memory (2026) - S01E02 (AMZN WEB-DL 1080p H.264 DDP 2.0) | Jiyi Guanli Ju (2026) | 记忆管理局", "[ZeroReverse] False Memory - S01E02 (WEBRip 1080p x265)", "[Group] False Memory - 02 (1080p) [ABCD1234].mkv", "www.UIndex.org    -    False Memory S01E02 1080p WEB", "【组】[TV] False Memory - S01E02 [1080p]"]
+    let hits: Vec<Hit> = []
+    for i in 0..names.len() { hits.push(Hit { title: names[i].clone(), magnet: build_magnet("ab20c24721fb3761c5621d6ba838dfe7d74c9fe$i", names[i]) }) }
+    assert streams_from_hits(hits, show, 1, 2).len() == 6
+    assert streams_from_hits(hits, show, 1, 3).is_empty()
+    assert streams_from_hits(hits, show, 2, 2).is_empty()
+    assert title_matches("Amelie.2001.1080p", "Amélie", "2001", false) && title_matches("Tom.and.Jerry.S01E01", "Tom & Jerry", "1940", true)
+    assert !title_matches("[Group] Other False Memory S01E02", "False Memory", "2026", true)
+    assert !title_matches("False Memory - 02 11 Something", "False", "2026", true)
+}
+
+test "an episode no release is named after is found in batches" {
+    let show = Title { id: "tt0069576", kind: "series", name: "Doraemon", years: "1979-2005" }
+    let seasons: Vec<Season> = [season_of(0, 3), season_of(1, 235), season_of(2, 256)]
+    let names = ["Doraemon (1979) - S01-S06 - Hindi dub [HEVC]", "[ARR] Doraemon TV 001-192+Specials", "[X] Doraemon (1979) 0201~0230 [1979.11.01]", "Doraemon (1979) - 280 episodes - English subtitles [v2][BATCH]",
+        "Doraemon (2005) - 100 episodes [BATCH]", "[Raws] Doraemon (1979) mini-batch pt.4", "[Fabre-RAW] Doraemon Movies 01-25 (1980-2004)", "[Raws] Doraemon (2005) - 218 (1080p).mkv", "[Raws] Doraemon (1979) - 218 (1080p).mkv", "Stand by Me Doraemon 2 (2020)"]
+    let hits: Vec<Hit> = []
+    for i in 0..names.len() { hits.push(Hit { title: names[i].clone(), seeders: 50 - i, magnet: build_magnet("ab20c24721fb3761c5621d6ba838dfe7d74c9fe$i", names[i]) }) }
+    let got = batches_from_hits(hits, show, 1, 218, seasons)
+    assert releases(got) == "${names[0]}|${names[2]}|${names[3]}|${names[8]}"
+    assert got[0].want == Option.Some(Want { season: 1, episode: 218, number: 218 }) && got[3].want.is_none()
+    assert absolute_number(seasons, 2, 5) == 240
+    assert batches_from_hits(hits, show, 0, 1, seasons).is_empty()
+}
+
+priv fn video(name: str) -> TorrentFile { TorrentFile { name: name.clone(), length: 1 } }
+
+test "the wanted episode is picked from a batch, never guessed" {
+    let want = Want { season: 2, episode: 5, number: 240 }
+    assert (episode_file([video("a/Show - 239.mkv"), video("a/[G] Show (1979) - 240 (DVD).mkv")], want) ?? 9) == 1
+    assert (episode_file([video("240 - Early.mkv"), video("Show S02E05.mkv")], want) ?? 9) == 1
+    assert (episode_file([video("Show S01E240.mkv"), video("Show - 240.srt"), video("Show - 24.mkv")], want) ?? 9) == 9
+    assert episode_range("Show 1979-2005").is_none() && episode_range("Show 01 - 26") == Option.Some((1u64, 26u64))
+}

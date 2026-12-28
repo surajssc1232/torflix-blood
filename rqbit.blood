@@ -1,0 +1,375 @@
+/// The torrent engine: rqbit, linked into torflix and driven over HTTP on this
+/// machine, which is where the player streams from too.
+///
+/// It listens on 127.0.0.1:3031 and for peers on 41030, so it never meets an
+/// engine the Rust app started. Downloads left running move to a second
+/// torflix-blood in the background, started with `--daemon`.
+namespace torflix
+
+pub const DEFAULT_API: str = "http://127.0.0.1:3031"
+/// Every folder torflix streams into starts with this, directly under the temp folder.
+pub const TEMP_PREFIX: str = "tfblood-"
+
+pub struct TorrentFile {
+    pub name: str
+    pub length: u64
+    pub included: bool = true
+    /// Bytes on disk.
+    pub have: u64 = 0
+}
+
+pub struct Torrent {
+    pub id: u64
+    pub name: str
+    pub info_hash: str = ""
+    pub folder: str = ""
+    pub files: Vec<TorrentFile> = []
+    /// "initializing", "live", "paused", "error", or "" before it's known.
+    pub state: str = ""
+    pub done: u64 = 0
+    pub total: u64 = 0
+    pub finished: bool = false
+    pub error: str = ""
+    pub mbps: f64 = 0.0
+    pub speed: str = "-"
+    pub eta: str = ""
+    pub peers: u64 = 0
+}
+
+/// Where a download sits on the downloads page, in the order drawn.
+pub fn Torrent.group(t: Torrent) -> u64 {
+    if t.finished { return 4 }
+    match t.state { "live" => 0, "paused" => 2, "error" => 3, _ => 1 }
+}
+
+pub const GROUPS: [str; 5] = ["downloading", "starting", "paused", "failed", "done"]
+
+pub fn Torrent.fraction(t: Torrent) -> f64 { if t.total == 0 { 0.0 } else { t.done.to_f64() / t.total.to_f64() } }
+
+priv fn files_from(v: std.json.Value) -> Vec<TorrentFile> {
+    let out: Vec<TorrentFile> = []
+    let .Some(list) = v.get_view("files") else { return out }
+    for i in 0..list.len() {
+        let .Some(f) = list.at_view(i) else { break }
+        let included = match f.get_view("included") { .Some(b) => b.as_bool() ?? true, .None => true }
+        out.push(TorrentFile { name: slashed(jtext(f, "name")), length: jnum(f, "length") ?? 0, included })
+    }
+    out
+}
+
+/// Fold `/torrents/{id}` into a torrent.
+pub fn read_details(mut t: Torrent, v: std.json.Value) {
+    let name = jtext(v, "name")
+    if name.len() > 0 { t.name = name }
+    t.folder = slashed(jtext(v, "output_folder"))
+    t.files = files_from(v)
+}
+
+/// Fold `/torrents/{id}/stats/v1` into a torrent.
+pub fn read_stats(mut t: Torrent, v: std.json.Value) {
+    t.state = jtext(v, "state")
+    t.done = jnum(v, "progress_bytes") ?? 0
+    t.total = jnum(v, "total_bytes") ?? 0
+    t.finished = jbool(v, "finished")
+    t.error = jtext(v, "error")
+    if v.get_view("file_progress") is .Some(p) {
+        for i in 0..t.files.len() {
+            if p.at_view(i) is .Some(n) { t.files[i].have = n.as_u64() ?? 0 }
+        }
+    }
+    let .Some(live) = v.get_view("live") else { return }
+    if live.get_view("download_speed") is .Some(s) {
+        t.mbps = to_f64(jtext(s, "mbps")) ?? 0.0
+        t.speed = jtext(s, "human_readable")
+    }
+    if live.get_view("time_remaining") is .Some(r) { t.eta = jtext(r, "human_readable") }
+    if live.get_view("snapshot") is .Some(s) {
+        if s.get_view("peer_stats") is .Some(p) { t.peers = jnum(p, "live") ?? 0 }
+    }
+}
+
+/// Which file a player should get: the one asked for, or else the largest video.
+pub fn main_file(files: Vec<TorrentFile>, wanted: Option<u64>) -> Option<u64> {
+    if wanted is .Some(i) { if i < files.len() { return .Some(i) } }
+    let best: Option<u64> = .None
+    for i in 0..files.len() {
+        if !is_video(files[i].name) { continue }
+        if best is .Some(b) { if files[b].length >= files[i].length { continue } }
+        best = .Some(i)
+    }
+    best
+}
+
+pub fn no_episode(w: Want) -> Fault { Fault { msg: "no file in this batch is marked S${pad2(w.season)}E${pad2(w.episode)} or ${w.number}, try another" } }
+
+/// True for the folders torflix streams into, directly under the temp folder.
+pub fn is_temp_folder(d: Dirs, path: str) -> bool {
+    let .Some(rest) = after_prefix(path, "${d.tmp}/$TEMP_PREFIX") else { return false }
+    rest.len() > 0 && !has(rest, "/")
+}
+
+// The API
+
+priv fn engine_call(move req: http.ClientRequest, timeout_ms: u64) -> std.json.Value needs { http.Client } fails { Fault } {
+    let r = try {
+        http.Client.execute(req.with_timeout(http.ClientTimeout { connect_ms: 2_000, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }))?
+    } catch { _ => fail Fault { msg: "could not reach the torrent engine" } }
+    let text = std.text.from_utf8_lossy(r.body.view_of())
+    if r.status >= 400 {
+        let why = jtext(parse_json(text), "human_readable")
+        fail Fault { msg: if why.len() > 0 { snip(why) } else { "engine: HTTP ${r.status} ${snip(text)}" } }
+    }
+    parse_json(text)
+}
+
+pub fn engine_get(base: str, path: str) -> std.json.Value needs { http.Client } fails { Fault } {
+    engine_call(move http.ClientRequest.get("$base$path"), 10_000)?
+}
+
+pub fn engine_post(base: str, path: str) needs { http.Client } fails { Fault } {
+    let _ = engine_call(move http.ClientRequest.post("$base$path"), 10_000)?
+}
+
+pub fn engine_up(base: str) -> bool needs { http.Client } {
+    try { let _ = engine_call(move http.ClientRequest.get("$base/torrents"), 2_000)?; true } catch { _ => false }
+}
+
+pub fn list_torrents(base: str) -> Vec<Torrent> needs { http.Client } fails { Fault } {
+    let v = engine_get(base, "/torrents")?
+    let out: Vec<Torrent> = []
+    let .Some(list) = v.get_view("torrents") else { return out }
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { break }
+        let hash = jtext(x, "info_hash")
+        let name = jtext(x, "name")
+        out.push(Torrent { id: jnum(x, "id") ?? 0, name: if name.len() > 0 { name } else { hash.clone() }, info_hash: hash })
+    }
+    out
+}
+
+/// A torrent with its files and folder.
+pub fn torrent_details(base: str, id: u64) -> Torrent needs { http.Client } fails { Fault } {
+    let v = engine_get(base, "/torrents/$id")?
+    let t = Torrent { id, name: "", info_hash: jtext(v, "info_hash") }
+    read_details(mut t, v)
+    t
+}
+
+/// The add-torrent path. The folder has to be percent-encoded: download
+/// folders are named after the title, and a raw space breaks the request.
+pub fn add_path(folder: str, only: Option<u64>) -> str {
+    let p = "/torrents?overwrite=true&output_folder=${urlencode(folder)}"
+    if only is .Some(i) { p.push("&only_files=$i") }
+    p
+}
+
+priv fn post_target(base: str, path: str, target: str) -> std.json.Value needs { http.Client, std.sys.Fs } fails { Fault } {
+    let t = target.trim()
+    let req = http.ClientRequest.post("$base$path")
+    if t.starts_with("magnet:") || t.starts_with("http://") || t.starts_with("https://") {
+        return engine_call(move req.with_text_body(t), 120_000)?
+    }
+    let bytes = try { std.sys.Fs.read(t)? } catch { _ => fail Fault { msg: "can't read $t" } }
+    engine_call(move req.with_bytes_body(move bytes), 120_000)?
+}
+
+/// Add a magnet, a link to a .torrent, or a local .torrent, downloading into
+/// `folder`: only file `only` when given, or the whole torrent if the engine
+/// won't have that index. Returns the torrent's id.
+///
+/// rqbit hands two adds in flight at once the same id and quietly drops the
+/// second, so callers hold the add lock.
+pub fn add_torrent(base: str, target: str, folder: str, only: Option<u64>) -> u64 needs { http.Client, std.sys.Fs } fails { Fault } {
+    if only.is_some() {
+        try { return jnum(post_target(base, add_path(folder, only), target)?, "id") ?? 0 } catch { _ => () }
+    }
+    let v = post_target(base, add_path(folder, .None), target)?
+    let .Some(id) = jnum(v, "id") else { fail Fault { msg: "the engine didn't take the torrent" } }
+    id
+}
+
+/// A torrent's files, asked of its peers without adding it.
+pub fn peek_torrent(base: str, target: str) -> Vec<TorrentFile> needs { http.Client, std.sys.Fs } fails { Fault } {
+    let v = post_target(base, "/torrents?list_only=true", target)?
+    let .Some(d) = v.get_view("details") else { fail Fault { msg: "no file list" } }
+    files_from(d)
+}
+
+/// Fetch only this file. rqbit refuses while a torrent is still initializing,
+/// which is right after it's added, so that is waited out.
+pub fn narrow_to(base: str, id: u64, file: u64) needs { http.Client, std.sys.Clock } fails { Fault } {
+    let i: u64 = 0
+    loop {
+        try {
+            let _ = engine_call(move http.ClientRequest.post("$base/torrents/$id/update_only_files").with_json_body("{\"only_files\":[$file]}"), 10_000)?
+            return
+        } catch {
+            Fault { msg } => if i == 100 || !has(msg, "initializing") { fail Fault { msg: msg.clone() } }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 300_000_000 })
+        i += 1
+    }
+}
+
+pub fn stream_url(base: str, id: u64, file: u64) -> str { "$base/torrents/$id/stream/$file" }
+
+pub fn playlist_url(base: str, id: u64) -> str { "$base/torrents/$id/playlist" }
+
+// The process
+
+/// Is `name` somewhere on PATH, or where its installer usually puts it?
+pub fn on_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let win = std.os.windows()
+    let dirs: Vec<str> = []
+    for dir in (std.sys.Env.var("PATH") ?? "").split(if win { ";" } else { ":" }) { dirs.push(slashed(dir.trim())) }
+    if win {
+        for root in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+            let at = slashed(env_text(root))
+            if at.len() == 0 { continue }
+            for sub in ["VideoLAN/VLC", "mpv", "Programs/mpv", "mpv.net"] { dirs.push(std.path.join(at, sub)) }
+        }
+        dirs.push(std.path.join(slashed(env_text("USERPROFILE")), "scoop/shims"))
+    }
+    if std.os.macos() { for x in ["/opt/homebrew/bin", "/usr/local/bin", "/Applications/mpv.app/Contents/MacOS", "/Applications/VLC.app/Contents/MacOS"] { dirs.push(x.clone()) } }
+    for dir in dirs {
+        if dir.len() == 0 { continue }
+        let p = std.path.join(dir, if win { "$name.exe" } else { name.clone() })
+        if exists(p) { return .Some(p) }
+    }
+    .None
+}
+
+/// The first player there is, as a command: quoted, since it may hold spaces.
+pub fn find_player() -> str needs { std.sys.Env, std.sys.Fs } {
+    for name in ["mpv", "vlc"] {
+        if on_path(name) is .Some(p) { return if has(p, " ") { "\"$p\"" } else if std.os.windows() || std.os.macos() { p } else { name.clone() } }
+    }
+    ""
+}
+
+/// Held while torflix is open.
+pub fn app_lock(d: Dirs) -> str { std.path.join(d.data, "app.lock") }
+/// Held by the torflix left downloading in the background.
+priv fn daemon_lock(d: Dirs) -> str { std.path.join(d.data, "daemon.lock") }
+/// Asks that one to stop.
+priv fn stop_file(d: Dirs) -> str { std.path.join(d.data, "daemon.stop") }
+
+/// A download that is getting somewhere. Paused and failed ones can't by
+/// themselves, so they're no reason to keep an engine running.
+pub fn Torrent.is_going(t: Torrent) -> bool { !t.finished && t.state != "paused" && t.state != "error" }
+
+/// Peers get a port of their own per engine: 41030 beside the usual 3031, and
+/// as far along from there as the engine's own port is.
+pub fn peer_port(base: str) -> u64 {
+    let parts = host_of(base).split(":")
+    let api = to_u64(parts[parts.len() - 1]) ?? 3031
+    let at = api + 37_999
+    if at > 65_535 { 41_030 } else { at }
+}
+
+/// Start the engine in this process, on `base`'s address.
+pub fn start_engine(own: Setup, downloads: str) needs { Native } fails { Fault } {
+    let d = own.dirs.clone()
+    native_engine("{\"api\":${std.json.encode(host_of(own.base))},\"peer_port\":${peer_port(own.base)},\"downloads\":${std.json.encode(downloads)},\"session\":${std.json.encode(std.path.join(d.data, "session"))},\"dht\":${std.json.encode(std.path.join(d.cache, "dht.json"))}}")?
+}
+
+pub fn engine_here() -> bool needs { Native } { Native.engine_running() == 1 }
+
+/// The system is shutting down, or someone ran `kill`. A closed terminal is
+/// what the background is for, so that one doesn't count.
+priv fn told_to_stop(signals: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    let .Some(w) = signals else { return false }
+    let got: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(w)? } catch { _ => .None }
+    match got { .Some(.Term) | .Some(.Int) => true, _ => false }
+}
+
+/// `--daemon`: see the downloads through after torflix has closed, then go,
+/// rather than seed forever. While torflix is open again it only serves it.
+pub fn run_daemon(own: Setup, downloads: str, signals: Option<std.sys.SignalWatcher>) needs { http.Client, Native, std.sys.Signals, std.sys.Fs, std.sys.Clock } {
+    let d = own.dirs.clone()
+    // The torflix that left this behind may still be letting go of the port.
+    let up = false
+    for _ in 0..40u64 {
+        if lock_path(daemon_lock(d)) {
+            let _ = remove_file(stop_file(d))
+            try { start_engine(own, downloads)?; up = true } catch { _ => () }
+        }
+        if up { break }
+        pause_ms(250)
+    }
+    if !up { return }
+    if !is_locked(app_lock(d)) { clear_leftovers(d, own.base) }
+    let misses: u64 = 0
+    let rounds: u64 = 0
+    while !exists(stop_file(d)) && engine_here() && !told_to_stop(signals) {
+        pause_ms(1000)
+        if is_locked(app_lock(d)) { rounds = 0; continue }
+        rounds += 1
+        let going = false
+        try {
+            for t in list_torrents(own.base)? {
+                let full = t.clone()
+                read_stats(mut full, engine_get(own.base, "/torrents/${t.id}/stats/v1")?)
+                if full.is_going() { going = true }
+            }
+            misses = 0
+        } catch { _ => { misses += 1; going = misses < 10 } }
+        // Restored downloads take a moment to say how far they got.
+        if !going && rounds >= 15 { break }
+    }
+    Native.engine_stop()
+    let _ = remove_file(stop_file(d))
+    unlock_path(daemon_lock(d))
+}
+
+pub fn daemon_running(d: Dirs) -> bool needs { Native } { is_locked(daemon_lock(d)) }
+
+/// Ask the torflix in the background to stop, and wait for it to. False when
+/// there is none.
+pub fn stop_daemon(d: Dirs) -> bool needs { Native, std.sys.Fs, std.sys.Clock } {
+    if !is_locked(daemon_lock(d)) { return false }
+    let _ = put_text(stop_file(d), "")
+    for _ in 0..60u64 {
+        if !is_locked(daemon_lock(d)) { break }
+        pause_ms(200)
+    }
+    true
+}
+
+/// Drop streams left behind by a torflix that didn't get to tidy up, and the
+/// folders they were in.
+pub fn clear_leftovers(d: Dirs, base: str) needs { http.Client, std.sys.Fs } {
+    let list = try { list_torrents(base)? } catch { _ => [] }
+    for t in list {
+        try {
+            if is_temp_folder(d, torrent_details(base, t.id)?.folder) { engine_post(base, "/torrents/${t.id}/forget")? }
+        } catch { _ => () }
+    }
+    let entries = try { std.sys.Fs.list(d.tmp)? } catch { _ => return }
+    for e in entries {
+        if e.name.starts_with(TEMP_PREFIX) { drop_temp(d, std.path.join(d.tmp, e.name)) }
+    }
+}
+
+/// Delete one of torflix's own temp folders; anything else is left alone.
+pub fn drop_temp(d: Dirs, path: str) needs { std.sys.Fs } {
+    if !is_temp_folder(d, path) { return }
+    try { std.sys.Fs.remove_tree(path)? } catch { _ => { let _ = remove_file(path) } }
+}
+
+/// Move a torrent's files from `root` into `dest`, keeping the layout the
+/// torrent gave them. Returns how many were moved.
+pub fn move_into_folder(root: str, dest: str, files: Vec<TorrentFile>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let moved: u64 = 0
+    for f in files {
+        // A torrent names its own files, so refuse anything that would escape `root`.
+        if f.name.starts_with("/") || (std.os.windows() && has(f.name, ":")) || (f.name.split("/").any { p => p == ".." || p == "." || p == "" }) { continue }
+        let src = std.path.join(root, f.name)
+        let target = std.path.join(dest, f.name)
+        if !exists(src) || exists(target) { continue }
+        std.sys.Fs.make_dir_all(try { std.path.parent(target)? } catch { _ => dest.clone() })?
+        std.sys.Fs.rename(src, target)?
+        moved += 1
+    }
+    moved
+}

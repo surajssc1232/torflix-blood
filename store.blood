@@ -1,0 +1,301 @@
+/// Where torflix keeps things, and the JSON-on-disk helpers every store shares.
+namespace torflix
+
+/// What went wrong, in words fit for the status line.
+@derive(Show)
+pub struct Fault { msg: str }
+
+/// Every folder the app reads or writes. Worked out once in `main`, so tests
+/// can point the whole app at a scratch folder.
+pub struct Dirs {
+    pub home: str
+    pub config: str
+    pub data: str
+    pub cache: str
+    pub tmp: str
+    pub downloads: str
+}
+
+priv fn env_dir(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.trim().len() == 0 { fallback.clone() } else { v }
+}
+
+/// Paths are kept with forward slashes everywhere, which Windows takes too.
+pub fn slashed(p: str) -> str { if std.os.windows() { std.text.replace(p, "\\", "/") } else { p.clone() } }
+
+/// The folders are named `torflix-blood`, never `torflix`: the Rust app owns those.
+pub fn Dirs.from_env() -> Dirs needs { std.sys.Env } {
+    let (win, mac) = (std.os.windows(), std.os.macos())
+    let home = slashed(env_dir(if win { "USERPROFILE" } else { "HOME" }, if win { "C:/" } else { "/tmp" }))
+    let config = if win { slashed(env_dir("APPDATA", std.path.join(home, "AppData/Roaming"))) } else { env_dir("XDG_CONFIG_HOME", std.path.join(home, if mac { "Library/Application Support" } else { ".config" })) }
+    let data = if win { slashed(env_dir("LOCALAPPDATA", std.path.join(home, "AppData/Local"))) } else { env_dir("XDG_DATA_HOME", std.path.join(home, if mac { "Library/Application Support" } else { ".local/share" })) }
+    let cache = if win { std.path.join(data, "torflix-blood") } else { env_dir("XDG_CACHE_HOME", std.path.join(home, if mac { "Library/Caches" } else { ".cache" })) }
+    let tmp = slashed(env_dir(if win { "TEMP" } else { "TMPDIR" }, if win { std.path.join(data, "Temp") } else { "/tmp" }))
+    Dirs {
+        config: slashed(env_dir("TORFLIX_BLOOD_CONFIG_DIR", std.path.join(config, "torflix-blood")))
+        data: std.path.join(data, "torflix-blood")
+        cache: std.path.join(cache, if win { "cache" } else { "torflix-blood" })
+        // macOS ends its temp folder with a slash.
+        tmp: if tmp.len() > 1 { before_suffix(tmp, "/") ?? tmp } else { tmp }
+        downloads: std.path.join(env_dir("XDG_DOWNLOAD_DIR", std.path.join(home, "Downloads")), "torflix-blood")
+        home: home
+    }
+}
+
+/// Everything under one folder, for tests.
+pub fn Dirs.under(root: str) -> Dirs {
+    Dirs {
+        home: root.clone()
+        config: std.path.join(root, "config")
+        data: std.path.join(root, "data")
+        cache: std.path.join(root, "cache")
+        tmp: std.path.join(root, "tmp")
+        downloads: std.path.join(root, "downloads")
+    }
+}
+
+pub fn now_secs() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+pub fn today() -> str needs { std.sys.Clock } { date_of(now_secs()) }
+
+/// Shorten a path under the home folder for display.
+pub fn Dirs.tilde(d: Dirs, p: str) -> str {
+    if p == d.home { return "~" }
+    match after_prefix(p, "${d.home}/") { .Some(rest) => "~/$rest", .None => p.clone() }
+}
+
+/// Expand a leading `~` so a hand-typed path like `~/Movies` works.
+pub fn Dirs.expand(d: Dirs, raw: str) -> str {
+    let p = slashed(raw.trim())
+    if p == "~" { return d.home.clone() }
+    match after_prefix(p, "~/") { .Some(rest) => std.path.join(d.home, rest), .None => p }
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+pub fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+}
+
+/// Write a file, making its folder first. Says whether it worked.
+pub fn put_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.write_text(path, text)?
+        true
+    } catch { _ => false }
+}
+
+pub fn remove_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+}
+
+/// Seconds since the file last changed.
+pub fn file_age(path: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } {
+    try { .Some(now_secs() - std.sys.Fs.stat(path)?.modified.ns / 1_000_000_000) } catch { _ => .None }
+}
+
+/// Read a JSON file. One that doesn't parse is set aside as `*.corrupt.<time>`
+/// rather than silently overwritten on the next save.
+pub fn load_json<T: std.Json>(path: str) -> Option<T> needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(text) = read_text(path) else { return .None }
+    try { .Some(std.json.decode<T>(text)?) } catch {
+        _ => {
+            try { std.sys.Fs.rename(path, "$path.corrupt.${now_secs()}")? } catch { _ => () }
+            .None
+        }
+    }
+}
+
+pub fn save_json<T: std.Json>(path: str, value: T) -> bool needs { std.sys.Fs } {
+    let text = std.json.encode(value)
+    put_text(path, try { std.json.format_pretty(text)? } catch { _ => text })
+}
+
+/// FNV-1a: a stable hash for naming cache and state files.
+pub fn stable_hash(s: str) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+/// A name safe to use as a file name, for keys that come from outside.
+pub fn safe_file_name(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        if i == 64 { break }
+        let b = s.byte(i)
+        if is_alnum(b) || b == '-' || b == '_' { std.text.push_byte(mut out, b) } else { out.push("_") }
+    }
+    out
+}
+
+// Settings
+
+@derive(std.Json)
+pub struct Config {
+    /// Player command such as `mpv` or `vlc --fullscreen`; empty auto-detects.
+    pub player: str = ""
+    /// Where permanent downloads go; empty uses the platform default.
+    pub download_dir: str = ""
+    /// Subtitle language as OpenSubtitles tags it (ISO 639-2), or `off`.
+    pub subtitle_lang: str = "eng"
+    /// What the home search box searches: titles in the catalog, or torrents.
+    pub search_catalog: bool = false
+    /// Folders recently downloaded into, most recent first.
+    pub recent_dests: Vec<str> = []
+    /// Letterboxd username whose watchlist to show, if any.
+    pub letterboxd_user: str = ""
+    /// When an episode is watched to the end, play the next one.
+    pub autoplay_next: bool = true
+    pub tv_playlists: Vec<str> = []
+    /// The keys were shown once already.
+    pub help_seen: bool = false
+}
+
+pub const SUBTITLE_LANGS: [(str, str); 17] = [
+    ("off", "off"), ("eng", "English"), ("spa", "Spanish"), ("fre", "French"), ("ger", "German"),
+    ("ita", "Italian"), ("por", "Portuguese"), ("pob", "Portuguese (BR)"), ("dut", "Dutch"), ("pol", "Polish"),
+    ("rus", "Russian"), ("tur", "Turkish"), ("ara", "Arabic"), ("hin", "Hindi"), ("jpn", "Japanese"),
+    ("kor", "Korean"), ("chi", "Chinese"),
+]
+
+pub fn subtitle_lang_label(code: str) -> str {
+    for (c, label) in SUBTITLE_LANGS {
+        if same(c, code) { return label.clone() }
+    }
+    "custom"
+}
+
+pub fn Config.load(d: Dirs) -> Config needs { std.sys.Fs, std.sys.Clock } {
+    load_json<Config>(std.path.join(d.config, "config.json")) ?? Config {}
+}
+
+pub fn Config.save(c: Config, d: Dirs) needs { std.sys.Fs } {
+    let _ = save_json(std.path.join(d.config, "config.json"), c)
+}
+
+/// How many recently used folders the picker offers.
+pub const RECENTS: u64 = 5
+
+/// Put a folder at the top of the recent ones, and make it what plain `d` uses.
+pub fn Config.remember_dest(mut c: Config, dir: str) {
+    c.recent_dests.retain { x => x != dir }
+    try { c.recent_dests.insert(0, dir.clone())? } catch { _ => () }
+    c.recent_dests.truncate(RECENTS)
+    c.download_dir = dir.clone()
+}
+
+// History
+
+pub const MAX_HISTORY: u64 = 200
+
+@derive(std.Json)
+pub struct Entry {
+    pub title: str
+    /// Magnet link, torrent URL, or local .torrent path: whatever was added.
+    pub target: str
+    /// Downloaded to keep, rather than streamed.
+    pub download: bool = false
+    pub dest: str = ""
+    /// Unix seconds.
+    pub at: i64 = 0
+}
+
+/// Newest first. Watching the same thing again moves it to the top.
+pub fn push_entry(mut list: Vec<Entry>, move e: Entry) {
+    list.retain { x => x.target != e.target || x.download != e.download }
+    try { list.insert(0, move e)? } catch { _ => () }
+    list.truncate(MAX_HISTORY)
+}
+
+pub fn load_history(d: Dirs) -> Vec<Entry> needs { std.sys.Fs, std.sys.Clock } {
+    load_json<Vec<Entry>>(std.path.join(d.data, "history.json")) ?? []
+}
+
+pub fn save_history(d: Dirs, list: Vec<Entry>) needs { std.sys.Fs } {
+    let _ = save_json(std.path.join(d.data, "history.json"), list)
+}
+
+/// "just now", "12m ago", "3h ago", "2d ago", then a plain date after a week.
+pub fn format_when(at: i64, now: i64) -> str {
+    let secs = if now > at { now - at } else { 0 }
+    if secs < 60 { return "just now" }
+    if secs < 3600 { return "${secs / 60}m ago" }
+    if secs < 86400 { return "${secs / 3600}h ago" }
+    if secs < 604800 { return "${secs / 86400}d ago" }
+    date_of(at)
+}
+
+// Favorites
+
+@derive(std.Json)
+pub struct Favorite {
+    /// Catalog id, e.g. `tt0903747`.
+    pub id: str
+    pub kind: str
+    pub name: str
+    pub year: str = ""
+    pub added_at: i64 = 0
+}
+
+pub fn load_favorites(d: Dirs) -> Vec<Favorite> needs { std.sys.Fs, std.sys.Clock } {
+    load_json<Vec<Favorite>>(std.path.join(d.data, "favorites.json")) ?? []
+}
+
+pub fn save_favorites(d: Dirs, list: Vec<Favorite>) needs { std.sys.Fs } {
+    let _ = save_json(std.path.join(d.data, "favorites.json"), list)
+}
+
+pub fn is_favorite(list: Vec<Favorite>, id: str) -> bool { list.any { f => f.id == id } }
+
+/// Star or unstar; returns whether it's starred afterwards. Newest first.
+pub fn toggle_favorite(mut list: Vec<Favorite>, move fav: Favorite) -> bool {
+    if is_favorite(list, fav.id) {
+        list.retain { f => f.id != fav.id }
+        return false
+    }
+    try { list.insert(0, move fav)? } catch { _ => () }
+    true
+}
+
+/// Everything read from the environment, once, at the start. Background tasks
+/// can't read it themselves.
+pub struct Setup {
+    pub dirs: Dirs
+    /// Where the engine answers.
+    pub base: str = DEFAULT_API
+    /// Clipboard programs worth trying, best first.
+    pub clipboard: Vec<Vec<str>> = []
+    pub prowlarr: str = ""
+    pub prowlarr_key: str = ""
+    pub jackett: str = ""
+    pub jackett_key: str = ""
+}
+
+pub fn env_text(name: str) -> str needs { std.sys.Env } { (std.sys.Env.var(name) ?? "").trim() }
+
+pub fn Setup.from_env() -> Setup needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let clipboard: Vec<Vec<str>> = []
+    if std.os.windows() { clipboard.push(["clip"]) }
+    if std.os.macos() { clipboard.push(["pbcopy"]) }
+    if env_text("WAYLAND_DISPLAY").len() > 0 { clipboard.push(["wl-copy"]) }
+    if env_text("DISPLAY").len() > 0 {
+        clipboard.push(["xclip", "-selection", "clipboard"])
+        clipboard.push(["xsel", "--clipboard", "--input"])
+    }
+    let base = env_text("TORFLIX_BLOOD_RQBIT_URL")
+    Setup {
+        dirs: Dirs.from_env()
+        base: if base.len() > 0 { bare_url(base) } else { DEFAULT_API }
+        clipboard
+        prowlarr: bare_url(env_text("TORFLIX_PROWLARR_URL"))
+        prowlarr_key: env_text("TORFLIX_PROWLARR_APIKEY")
+        jackett: bare_url(env_text("TORFLIX_JACKETT_URL"))
+        jackett_key: env_text("TORFLIX_JACKETT_APIKEY")
+    }
+}
+
+/// A server's address without the slash people put at the end.
+priv fn bare_url(url: str) -> str { before_suffix(url, "/") ?? url.clone() }

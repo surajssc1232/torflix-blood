@@ -1,0 +1,1009 @@
+/// The pages, made of the pieces in `widgets.blood`.
+///
+/// Tabs along the top, then framed panels: the list, and beside it what is under
+/// the cursor: a film's poster and story, a torrent's numbers, a setting's
+/// meaning. The terminal's own background shows through; only the row under the
+/// cursor, chips and dialogs are filled in. Below 100 columns the right panel
+/// goes and its essentials move into the list.
+namespace torflix
+
+/// Past this the page stops growing, so a row's two ends stay in one glance.
+const MAX_W: u64 = 170
+const SIDE_FROM: u64 = 100
+/// Summaries wrap at this, however wide the page.
+const PROSE_W: u64 = 96
+
+// Where things go
+
+/// How tall the picture beside a list may be; the story keeps some room under it.
+pub fn side_rows(h: u64) -> u64 { if h >= 33 { 22 } else if h >= 21 { 12 } else { 0 } }
+/// On a title's own page: only where it leaves the list most of the page.
+pub fn card_rows(w: u64, h: u64) -> u64 { if h >= 28 && w >= 70 { 12 } else { 0 } }
+
+/// The strip above the keys: what is playing, or what will.
+priv fn strip_rows(a: App, rows: u64) -> u64 {
+    if a.playing.is_none() && a.up_next.is_none() || rows <= 12 { 0 } else if rows >= 22 { 3 } else { 1 }
+}
+
+/// The panels between the tabs and the keys, in cells: their left edge, their
+/// size, and how much of the right end is the side panel's.
+pub struct PageBox { pub x: u64, pub w: u64, pub h: u64, pub side: u64 }
+
+/// Where a poster's first cell is: under the tabs and inside a frame.
+pub const POSTER_Y: u64 = 3
+pub const POSTER_IN: u64 = 2
+
+pub fn page_box(a: App) -> PageBox { box_of(a, a.size.0, a.size.1) }
+
+priv fn box_of(a: App, cols: u64, rows: u64) -> PageBox {
+    let w = std.num.min(cols - 2, MAX_W)
+    PageBox { x: 1 + (cols - 2 - w) / 2, w, h: rows - 3 - strip_rows(a, rows), side: if w >= SIDE_FROM { std.num.max(38, w / 3) } else { 0 } }
+}
+
+const DOTS: [str; 8] = [" ", "▘", "▝", "▀", "▖", "▌", "▞", "▛"]
+
+/// The picture's lines. Blank where the terminal will show the picture itself,
+/// or while it's on its way; nothing if there is none.
+priv fn poster_lines(a: App) -> Vec<Vec<Bit>> {
+    let out: Vec<Vec<Bit>> = []
+    let .Some(s) = a.poster_place() else { return out }
+    let cells: Vec<u8> = []
+    if a.art_of(s) is .Some(art) {
+        if art.cells.is_empty() && art.code.len() == 0 { return out }
+        cells = art.cells.clone()
+    }
+    for y in 0..s.rows {
+        if cells.len() < s.cols * s.rows * 7 { out.push([plain(" ".repeat(s.cols))]); continue }
+        let line: Vec<Bit> = []
+        for x in 0..s.cols {
+            let c = (y * s.cols + x) * 7
+            line.push(Bit {
+                text: DOTS[(cells[c] % 8).to_u64()].clone()
+                dots: .Some((tui.Color.rgb(cells[c + 1], cells[c + 2], cells[c + 3]), tui.Color.rgb(cells[c + 4], cells[c + 5], cells[c + 6])))
+            })
+        }
+        out.push(line)
+    }
+    out
+}
+
+/// Both sides call it good from 60 up.
+priv fn critics_ink(n: i64) -> Ink { if n >= 60 { .Tomato } else { .Muted } }
+priv fn audience_ink(n: i64) -> Ink { if n >= 60 { .Popcorn } else { .Muted } }
+priv fn score_text(n: i64) -> str { if n >= 0 { "$n%" } else { "" } }
+
+/// The ratings with their names, on as few lines as they fit.
+priv fn rating_lines(a: App, id: str, w: u64) -> Vec<Vec<Bit>> {
+    let all: Vec<Vec<Bit>> = []
+    let score = a.score(id)
+    if score > 0.0 { all.push([chip(fixed(score, 1), .Good), muted(" Letterboxd")]) }
+    let n = a.tomatoes.get(id) ?? Tomato {}
+    let both: Vec<Bit> = [chip(score_text(n.percent), critics_ink(n.percent)), muted(" critics  "), chip(score_text(n.audience), audience_ink(n.audience)), muted(" audience · Rotten Tomatoes")]
+    let room: u64 = 0
+    for b in both { room += wide(b.text) }
+    // Side by side under one name, unless the panel is too narrow for it.
+    let paired = n.percent >= 0 && n.audience >= 0 && room <= w
+    if paired { all.push(both) }
+    if !paired && n.percent >= 0 { all.push([chip(score_text(n.percent), critics_ink(n.percent)), muted(" Rotten Tomatoes critics")]) }
+    if !paired && n.audience >= 0 { all.push([chip(score_text(n.audience), audience_ink(n.audience)), muted(" Rotten Tomatoes audience")]) }
+    let out: Vec<Vec<Bit>> = []
+    let used: u64 = 0
+    for one in all {
+        let long: u64 = 0
+        for b in one { long += wide(b.text) }
+        if out.len() > 0 && used + 3 + long <= w {
+            let last = out.len() - 1
+            out[last].push(plain("   "))
+            for b in one { out[last].push(b.clone()) }
+            used += 3 + long
+        } else {
+            out.push(one.clone())
+            used = long
+        }
+    }
+    out
+}
+
+// Along the top and the bottom
+
+pub const TABS: [str; 6] = ["Browse", "Downloads", "History", "Live TV", "Addons", "Settings"]
+
+/// The page a popup is over.
+pub fn App.under(a: App) -> Screen {
+    match a.screen { .Input | .Quit => a.back, .Delete => .Torrents, x => x }
+}
+
+priv fn tab_of(s: Screen) -> u64 {
+    match s { .Torrents | .Files => 1, .History => 2, .Tv => 3, .Addons => 4, .Settings => 5, _ => 0 }
+}
+
+/// The name, the tabs, and the engine's news; then a rule, heavy under the open tab.
+priv fn header(a: App, w: u64) -> (Vec<Bit>, Vec<Bit>) {
+    let line: Vec<Bit> = [strong(" ▶ torflix", .Accent), plain("   ")]
+    let on = tab_of(if a.screen == Screen.Folder { a.back } else { a.under() })
+    let going = a.unfinished()
+    let (from, long): (u64, u64) = (0, 0)
+    for i in 0..TABS.len() {
+        // Short of room, only the tab that is open.
+        if i != on && w < 96 { continue }
+        let at = bits_wide(line)
+        line.push(inked(" ${i + 1} ", if i == on { .Accent } else { .Faint }))
+        line.push(if i == on { strong(TABS[i], .Bright) } else { muted(TABS[i]) })
+        if i == 1 && going > 0 { line.push(inked(" $going", .Info)) }
+        line.push(plain(" "))
+        if i == on { from = at; long = bits_wide(line) - at }
+        line.push(plain("  "))
+    }
+    let ends: Vec<Bit> = []
+    if !a.engine_up { if a.now == 0 { ends.push(muted("starting the engine… ")) } else { ends.push(inked("● ", .Bad)); ends.push(muted("engine offline ")) } }
+    else {
+        let speed = 0.0
+        for t in a.torrents { speed += t.mbps }
+        if speed >= 0.05 { ends.push(inked("↓ ", .Info)); ends.push(plain("${fixed(speed, 1)} MiB/s ")) }
+    }
+    let n = bits_wide(ends)
+    let top = fitted(line, w - std.num.min(w, n), false, .Plain)
+    top.append_move(ends)
+    (top, [inked("─".repeat(from), .Track), inked("━".repeat(long), .Accent), inked("─".repeat(w - std.num.min(w, from + long)), .Track)])
+}
+
+/// What is playing, how far in, and before that, what it's waiting for: a mark,
+/// the name, a bar, the time.
+priv fn playing_line(p: NowPlaying, feed: str, now: u64, w: u64) -> Vec<Bit> {
+    let x = p.player.clone()
+    let title = clip(p.title, w / 3)
+    let ends = ""
+    let (frac, ink, mark) = if p.stage != Stage.Playing {
+        let secs = if now > p.since { (now - p.since).to_f64() / 1000000000.0 } else { 0.0 }
+        let pct = p.stage.percent(secs, x.buffer)
+        ends = "${p.stage.label()}${if feed.len() > 0 && w >= 90 { " · $feed" } else { "" }}  $pct%"
+        (pct.to_f64() / 100.0, Ink.Accent, spinner(now))
+    } else {
+        if x.position >= 0.0 { ends = clock_of(x.position.to_u64()) }
+        if x.duration > 0.0 { ends.push(" / ${clock_of(x.duration.to_u64())}") }
+        if x.stalled { ends = "buffering ${x.buffer}%  $ends" }
+        (if x.duration > 0.0 && x.position > 0.0 { x.position / x.duration } else { 0.0 }, if x.paused { Ink.Muted } else { Ink.Good }, if x.paused { "❚❚" } else { "▶" })
+    }
+    strip_line(mark, title, frac, ends, ink, w)
+}
+
+priv fn strip_line(mark: str, title: str, frac: f64, ends: str, ink: Ink, w: u64) -> Vec<Bit> {
+    let line: Vec<Bit> = [inked("$mark ", ink), bold(title), plain("  ")]
+    let used = bits_wide(line) + wide(ends) + 2
+    if used + 8 < w { line.append_move(rail(frac, w - used, ink)); line.push(plain("  ")) }
+    line.push(muted(ends))
+    line
+}
+
+priv fn strip(a: App, w: u64, tall: bool) -> Vec<Vec<Bit>> {
+    let inner = if tall { w - 4 } else { w }
+    let (name, line, ink) = if a.playing is .Some(p) {
+        (if p.stage != Stage.Playing { "Starting" } else if p.player.paused { "Paused" } else { "Now playing" }, playing_line(p, a.feed, a.now, inner), Ink.Line)
+    } else if a.up_next is .Some((n, at)) {
+        let ns = if at > a.now { at - a.now } else { 0 }
+        ("Up next", strip_line("▶", clip(n.episode.label(n.title.name), w / 2), 1.0 - ns.to_f64() / 10_000_000_000.0, "in ${(ns + 999_999_999) / 1_000_000_000}s", .Accent, inner), Ink.Accent)
+    } else { return [] }
+    if !tall { return [line] }
+    let foot: Vec<Bit> = if a.playing.is_some() { [] } else { let f = key_bits("enter", "now   "); f.append_move(key_bits("esc", "don't")); f }
+    framed(Frame { title: [strong(name, .Accent)], foot, ink }, inset([line]), w, 3)
+}
+
+/// What the line along the bottom says.
+pub fn footer_status(a: App) -> Bit {
+    if a.up_next is .Some((n, at)) {
+        let left_ns = if at > a.now { at - a.now } else { 0 }
+        return inked("up next in ${(left_ns + 999_999_999) / 1_000_000_000}s: ${n.episode.label(n.title.name)} · enter now, esc don't", .Accent)
+    }
+    inked(a.status, if a.status.starts_with("✗") { Ink.Bad } else if a.status.starts_with("✓") || a.status.starts_with("▶") { Ink.Good } else { Ink.Muted })
+}
+
+
+/// The keys that matter on the screen showing now, most useful first. `?`
+/// comes last and is never dropped for room.
+priv fn hints(a: App) -> Vec<(str, str)> {
+    match a.screen {
+        .Home => if a.typing {
+            if a.query.starts_with("/") { [("tab", "complete"), ("enter", "run"), ("esc", "clear")] }
+            else { [("enter", "search"), ("tab", "into the list"), ("ctrl+p", "source"), ("esc", "back")] }
+        } else { [("enter", "open"), ("/", "search"), (":", "commands"), ("tab", "next list"), ("d", "download"), ("f", "favorite"), ("q", "quit"), ("?", "keys")] }
+        .Discover => [("enter", "open"), ("d", "download"), ("f", "favorite"), ("b", "next list"), ("esc", "back"), ("?", "keys")]
+        .Title => match a.open {
+            .Some(o) if o.on_streams => [("enter", "play"), ("d", "download"), ("D", "download to"), ("t", "torrents"), ("m", "magnet"), ("esc", "back"), ("?", "keys")]
+            .Some(o) if o.title.is_series() => [("enter", "sources"), ("S", "whole season"), ("f", "favorite"), ("t", "torrents"), ("esc", "back"), ("?", "keys")]
+            _ => [("esc", "back"), ("?", "keys")]
+        }
+        .Tv => if a.tv_filtering { [("enter", "keep"), ("esc", "clear")] }
+            else if a.tv_manage { [("a", "add"), ("x", "remove"), ("esc", "channels")] }
+            else { [("enter", "play"), ("/", "filter"), ("a", "add playlist"), ("m", "manage"), ("r", "reload"), ("esc", "home")] }
+        .Addons => [("space", "on/off"), ("a", "install"), ("x", "remove"), ("esc", "home")]
+        .Settings => [("enter", "change"), ("←", "previous"), ("esc", "home")]
+        .Files => [("enter", "play"), ("p", "play all"), ("esc", "back"), ("?", "keys")]
+        .Results => if a.preview.is_some() { [("enter", "stream"), ("d", "download"), ("o", "sort"), ("esc", "close")] }
+            else if a.filtering { [("enter", "keep"), ("ctrl+u", "erase"), ("esc", "clear")] }
+            else { [("enter", "stream"), ("f", "files"), ("d", "download"), ("m", "magnet"), ("/", "search"), ("ctrl+f", "filter"), ("o", "sort"), ("esc", "back"), ("?", "keys")] }
+        .Delete => [("y", "keep files"), ("d", "delete files"), ("esc", "cancel")]
+        .Torrents => [("enter", "files"), ("space", "pause"), ("a", "add"), ("d", "remove"), ("tab", "history"), ("esc", "home"), ("?", "keys")]
+        .History => [("enter", "stream"), ("d", "download"), ("x", "remove"), ("tab", "home"), ("?", "keys")]
+        .Quit => [("y", "keep downloading"), ("n", "quit"), ("esc", "cancel")]
+        .Input => [("enter", "add"), ("esc", "cancel")]
+        .Folder => match a.picker {
+            .Some(p) if p.browsing => [("enter", "open"), ("d", "download here"), ("←", "up"), ("t", "type a path"), ("esc", "back")]
+            _ => [("enter", "download"), ("t", "type a path"), ("esc", "cancel")]
+        }
+    }
+}
+
+// Pages
+
+priv fn page_of(a: App, w: u64, h: u64, beside: bool) -> Sheet {
+    let s = match a.under() {
+        .Home => home_page(a, w, h)
+        .Discover => list_page(a, w, h)
+        .Title => title_page(a, w, h)
+        .Results => results_page(a, w, h)
+        .Files => files_page(a)
+        .History => history_page(a, beside)
+        .Tv => tv_page(a, h)
+        .Addons => addons_page(a, beside)
+        .Settings => settings_page(a, beside)
+        .Folder => folder_page(a, beside)
+        _ => torrents_page(a, w, beside)
+    }
+    // The panel the keys act on stands out from the one beside it.
+    if s.lit && s.frame.ink == Ink.Line { s.frame.ink = .Muted }
+    s
+}
+
+priv fn waiting(a: App, what: str) -> Vec<Bit> { [strong(spinner(a.now), .Accent), muted(what)] }
+priv fn nothing(what: str, then: str) -> Vec<Bit> { [bold(what), muted(then)] }
+priv fn failed(e: str) -> Vec<Bit> { [inked("✗ $e", .Bad)] }
+
+/// A row per title: its name, its year, and both ratings once known, in columns.
+priv fn title_rows(a: App, mut s: Sheet, l: TitleList, lit: bool, w: u64, h: u64) {
+    let .Ready(items) = l.state else { return }
+    s.lit = lit
+    if lit { s.focus = .Some(l.cursor); s.place(l.cursor, items.len()) }
+    let named = w >= 80 && h >= 16
+    let (lb, rt, au): (u64, u64, u64) = if named { (13, 10, 11) } else { (6, 6, 6) }
+    if named { s.top.push(Row { line: [inked("Title", .Faint)], right: [inked("Year", .Faint), inked(right("Letterboxd", lb), .Faint), inked(right("Critics", rt), .Faint), inked(right("Audience", au), .Faint)] }) }
+    for i in 0..items.len() {
+        let t = items[i].clone()
+        let year = t.year().clone()
+        let line = [plain(t.name)].to_vec()
+        if t.is_series() && l.label == "search" { line.push(inked("  series", .Info)) }
+        if is_favorite(a.favorites, t.id) { line.push(inked("  ♥", .Accent)) }
+        let score = a.score(t.id)
+        let n = a.tomatoes.get(t.id) ?? Tomato {}
+        s.rows.push(Row { line, right: [
+            muted(right(year, 4))
+            inked(right(if score > 0.0 { fixed(score, 1) } else { "" }, lb), .Good)
+            inked(right(score_text(n.percent), rt), critics_ink(n.percent))
+            inked(right(score_text(n.audience), au), audience_ink(n.audience))
+        ], picked: lit && i == l.cursor })
+    }
+}
+
+/// The lists tab goes round, set into the panel's edge with the open one marked.
+priv fn list_names(a: App, on: u64, w: u64) -> Vec<Bit> {
+    let names: Vec<str> = []
+    for i in 0..BROWSE.len() { names.push(BROWSE[i].0.clone()) }
+    if a.config.letterboxd_user.len() > 0 && a.under() == Screen.Home { names.push("Watchlist") }
+    let all: u64 = 0
+    for n in names { all += wide(n) + 3 }
+    if all + 26 > w { return if on < names.len() { [strong(names[on], .Accent), inked("  ${on + 1}/${names.len()}", .Faint)] } else { [] } }
+    let line: Vec<Bit> = []
+    for i in 0..names.len() {
+        if i > 0 { line.push(inked(" ─ ", .Line)) }
+        line.push(if i == on { strong(names[i], .Accent) } else { muted(names[i]) })
+    }
+    line
+}
+
+priv fn home_page(a: App, w: u64, h: u64) -> Sheet {
+    let s = Sheet {}
+    let what = if a.config.search_catalog { "films and series" } else { "torrents" }
+    let room = w - std.num.min(w, wide(what) + 12)
+    let line: Vec<Bit> = [strong("› ", if a.typing { Ink.Accent } else { Ink.Muted })]
+    if a.query.len() > 0 { line.push(plain(if a.typing { tail(a.query, room) } else { clip(a.query, room) })) }
+    if a.typing { line.push(caret()) }
+    if a.query.len() == 0 { line.push(muted(if a.typing { "type a title, or / for a command" } else { "press / to search" })) }
+    if h >= 16 {
+        let ink = if a.typing { Ink.Accent } else { Ink.Line }
+        s.above = framed(Frame { title: [if a.typing { strong("Search", .Accent) } else { muted("Search") }], ends: [muted("in "), plain(what)], ink }, inset([line]), w, 3)
+    } else { line.push(muted("   $what")); s.above = [line] }
+    // Commands take the place of the list while typing "/…".
+    if a.typing && a.query.starts_with("/") {
+        s.frame.title = [strong("Commands", .Accent)]
+        for c in suggest_commands(a.query) { s.add([strong(left(c.name(), 14), .Accent), muted(c.description())]) }
+        s.empty = nothing("no such command", "esc clears it")
+        return s
+    }
+    s.frame.title = list_names(a, a.home_index, w)
+    if a.home.ranking { s.frame.ends = [inked("ranking by Letterboxd…", .Accent)] }
+    match a.home.state {
+        .Ready(_) => { title_rows(a, mut s, a.home, !a.typing, w, h); s.empty = nothing("nothing to show", "tab goes to the next list") }
+        .Failed(e) => s.empty = failed(e)
+        _ => s.empty = waiting(a, "loading ${a.home.name}…")
+    }
+    s
+}
+
+priv fn list_page(a: App, w: u64, h: u64) -> Sheet {
+    let s = Sheet {}
+    let l = a.found.clone()
+    s.frame.title = if a.browse_index is .Some(i) { list_names(a, i, w) } else { [strong(if l.label == "search" { "“${l.name}”" } else { "Favorites" }, .Accent)] }
+    if l.ranking { s.frame.ends = [inked("ranking by Letterboxd…", .Accent)] }
+    match l.state {
+        .Ready(v) => if v.is_empty() { s.empty = if l.name == "favorites" { nothing("no favorites yet", "press f on a title to keep it here") } else { nothing("nothing found", "/ searches again") } } else { title_rows(a, mut s, l, true, w, h) }
+        .Failed(e) => s.empty = failed(e)
+        _ => s.empty = waiting(a, "loading…")
+    }
+    s
+}
+
+/// A title's own lines: facts, ratings, people and story.
+priv fn title_card(a: App, o: OpenTitle, w: u64, most: u64) -> Vec<Vec<Bit>> {
+    let .Ready(d) = o.details else { return if o.details is .Failed(e) { [failed(e)] } else { [[strong("${spinner(a.now)} ", .Accent), muted("loading…")]] } }
+    let facts: Vec<str> = []
+    let years = if d.title.years.len() > 0 { d.title.years.clone() } else { o.title.years.clone() }
+    if years.len() > 0 { facts.push(years) }
+    let n = o.seasons().count { x => x.number > 0 }
+    if n > 0 { facts.push("$n season${if n == 1 { "" } else { "s" }}") }
+    if d.runtime.len() > 0 { facts.push(d.runtime.clone()) }
+    if !d.title.genres.is_empty() {
+        let g = d.title.genres.clone()
+        g.truncate(3)
+        facts.push(join(g, ", "))
+    }
+    let out: Vec<Vec<Bit>> = [[plain(join(facts, " · "))]]
+    let scores = rating_lines(a, o.title.id, w)
+    if !scores.is_empty() { if most >= 8 { out.push([]) }; out.append_move(scores) }
+    if most >= 8 { out.push([]) }
+    for (what, who) in [("with ", d.cast.clone()), ("by   ", d.director.clone())] {
+        if who.is_empty() || out.len() >= most { continue }
+        let c = who.clone()
+        c.truncate(3)
+        out.push([inked(what, .Faint), muted(join(c, ", "))])
+    }
+    if d.title.about.trim().len() > 0 && out.len() + 1 < most {
+        if most >= 8 { out.push([]) }
+        for l in wrapped_to(d.title.about, std.num.min(w, PROSE_W), most - out.len()) { out.push([plain(l)]) }
+    }
+    out
+}
+
+priv fn title_page(a: App, w: u64, h: u64) -> Sheet {
+    let s = Sheet { lit: true }
+    let .Some(o) = a.open else { return s }
+    let series = o.title.is_series()
+    let name: Vec<Bit> = [strong(o.title.name, .Accent)]
+    if is_favorite(a.favorites, o.title.id) { name.push(inked(" ♥", .Accent)) }
+    let kind: Vec<Bit> = [muted(if series { "series" } else { "film" })]
+    if h >= 20 {
+        let picture = poster_lines(a)
+        let pw: u64 = if picture.is_empty() { 0 } else { bits_wide(picture[0]) + 3 }
+        let most: u64 = if h >= 28 { 12 } else { 5 }
+        let card = title_card(a, o, w - 4 - pw, most)
+        let lines: Vec<Vec<Bit>> = []
+        // The same height with a picture or without, so nothing jumps when one lands.
+        let tall = if h >= 28 { 12 } else { std.num.max(3, card.len()) }
+        for i in 0..tall {
+            let line: Vec<Bit> = []
+            if pw > 0 { if i < picture.len() { line.append_move(picture[i].clone()); line.push(plain("   ")) } else { line.push(plain(" ".repeat(pw))) } }
+            if i < card.len() { line.append_move(card[i].clone()) }
+            lines.push(line)
+        }
+        s.above = framed(Frame { title: name, ends: kind }, inset(lines), w, tall + 2)
+    } else { s.frame.ends = name }
+    if o.on_streams || !series { source_rows(a, mut s, o, w); return s }
+    s.frame.title = [strong("Episodes", .Accent)]
+    let seasons = o.seasons()
+    let (at, total): (u64, u64) = (0, 0)
+    for si in 0..seasons.len() {
+        if seasons[si].episodes.is_empty() { continue }
+        if !s.rows.is_empty() { s.blank() }
+        let count = seasons[si].episodes.len()
+        s.section(if seasons[si].number == 0 { "Specials" } else { "Season ${seasons[si].number}" }, [muted("$count episode${if count == 1 { "" } else { "s" }} ")])
+        for ei in 0..count {
+            let e = seasons[si].episodes[ei].clone()
+            let picked = si == o.season_idx && ei == o.episode_idx
+            if picked { s.focus = .Some(s.rows.len()); at = total }
+            total += 1
+            s.rows.push(Row { line: [inked("${right("${e.number}", 3)}  ", .Info), plain(if e.title.len() > 0 { e.title.clone() } else { "Episode ${e.number}" })], right: [muted(e.released.split("T")[0])], picked })
+        }
+    }
+    s.place(at, total)
+    if total == 0 { s.empty = if o.details is .Ready(_) { nothing("no episodes listed", "t searches the torrents by name") } else { waiting(a, "loading episodes…") } }
+    s
+}
+
+/// 4K stands out, the rest is quiet.
+priv fn quality_ink(q: str) -> Ink { if has(q, "2160") || same(q, "4k") { .Accent } else if has(q, "1080") { .Info } else { .Muted } }
+
+const SIZE_W: u64 = 11
+const SEEDS_W: u64 = 8
+const FROM_W: u64 = 12
+
+/// The heads of the columns sources and results share; the sorted one is marked.
+priv fn torrent_heads(first: str, sort: Option<SortBy>, from: bool) -> Row {
+    let head = Row { line: [inked(first, if sort == Option.Some(SortBy.Name) { .Accent } else { .Faint })] }
+    head.right.push(inked(right("Size", SIZE_W), if sort == Option.Some(SortBy.Size) { .Accent } else { .Faint }))
+    head.right.push(inked(right("Seeds", SEEDS_W), if sort == Option.Some(SortBy.Seeders) { .Accent } else { .Faint }))
+    if from { head.right.push(inked("  ${left("From", FROM_W)}", .Faint)) }
+    head
+}
+
+/// The streams found for the film, or for the episode or season picked.
+priv fn source_rows(a: App, mut s: Sheet, o: OpenTitle, w: u64) {
+    let name = "Sources"
+    let whole = false
+    if o.title.is_series() {
+        if o.picked is .Some((season, episode)) {
+            whole = episode == 0
+            name = if whole { "Season $season, whole" } else { o.label() }
+        }
+    }
+    s.frame.title = [strong(name, .Accent)]
+    if whole { s.frame.title.push(muted("  d downloads every episode")) }
+    let .Ready(list) = o.streams else {
+        s.empty = if o.streams is .Loading { waiting(a, "finding sources…") } else { nothing("no sources yet", "pick an episode and press enter") }
+        return
+    }
+    if o.more { s.frame.ends = [inked("${spinner(a.now)} asking more sites", .Accent)] }
+    if list.is_empty() {
+        s.empty = nothing("nothing found for this one", "r tries again · t searches the torrents by name")
+        if !o.errors.is_empty() { s.empty.push(plain(" ")); s.empty.push(inked("no answer from some sources: ${quiet_errors(o.errors)}", .Faint)) }
+        return
+    }
+    let at = std.num.min(o.cursor, list.len() - 1)
+    s.focus = .Some(at)
+    s.place(at, list.len())
+    let from = w >= 66
+    s.top.push(torrent_heads("Quality  Release", .Some(.Seeders), from))
+    for i in 0..list.len() {
+        let x = list[i].clone()
+        let line: Vec<Bit> = [strong(left(if x.quality.len() > 0 { x.quality.clone() } else { "–" }, 9), quality_ink(x.quality)), plain(x.release)]
+        let tags: Vec<str> = []
+        if x.codec.len() > 0 { tags.push(x.codec.clone()) }
+        if x.languages.len() > 0 { tags.push(x.languages.clone()) }
+        if !tags.is_empty() { line.push(muted("  ${join(tags, " · ")}")) }
+        let size = if x.size > 0 { "${if x.size_estimated { "~" } else { "" }}${human_bytes(x.size)}" } else { "" }
+        let ends: Vec<Bit> = [muted(right(size, SIZE_W)), match x.seeders {
+            .Some(n) => inked(right("$n", SEEDS_W), seed_ink(n))
+            .None => muted(right(if x.is_torrent() { "?" } else { "http" }, SEEDS_W))
+        }]
+        if from { ends.push(muted("  ${left(if x.origin.len() > 0 { x.origin.clone() } else { x.addon.clone() }, FROM_W)}")) }
+        s.rows.push(Row { line, right: ends, picked: i == at })
+    }
+}
+
+priv fn seed_ink(n: u64) -> Ink { if n >= 20 { .Good } else if n > 0 { .Accent } else { .Bad } }
+
+priv fn group_name(g: u64) -> str { ["Downloading", "Starting", "Paused", "Failed", "Done"][g].clone() }
+priv fn group_ink(g: u64) -> Ink { [Ink.Info, Ink.Accent, Ink.Muted, Ink.Bad, Ink.Good][g] }
+priv fn group_mark(g: u64) -> str { ["↓", "◌", "❚", "✗", "✓"][g].clone() }
+
+/// What is being fetched, biggest first: the film, then its subtitles.
+priv fn wanted_files(t: Torrent) -> Vec<TorrentFile> {
+    let files = t.files.clone()
+    files.retain { f => f.included }
+    files.sort_by { x, y => std.Ord.cmp(y.length, x.length) }
+    files
+}
+
+priv fn percent_of(f: f64) -> str { "${(f * 100.0).to_u64()}%" }
+
+/// Two lines for what is under way, the second its bar; one for what is done.
+priv fn torrents_page(a: App, w: u64, beside: bool) -> Sheet {
+    let s = Sheet { lit: true, frame: Frame { title: [strong("Downloads", .Accent)] } }
+    if a.torrents.is_empty() { s.empty = nothing("nothing here yet", "press d on a film to download it, or a to add a magnet link"); return s }
+    s.place(a.torrent_cursor, a.torrents.len())
+    let group: u64 = 99
+    for i in 0..a.torrents.len() {
+        let t = a.torrents[i].clone()
+        let g = t.group()
+        if group != g {
+            if group != 99 { s.blank() }
+            let count = a.torrents.count { x => x.group() == g }
+            s.section(group_name(g), [muted("$count ")])
+        }
+        group = g
+        let picked = i == a.torrent_cursor
+        if picked { s.focus = .Some(s.rows.len()) }
+        let live = match a.playing { .Some(p) => p.torrent == Option.Some(t.id), .None => false }
+        let line: Vec<Bit> = [if live { inked("▶ ", .Good) } else { inked("${group_mark(g)} ", group_ink(g)) }, plain(t.name)]
+        let ends: Vec<Bit> = match g {
+            4 => [muted(human_bytes(t.total))]
+            3 => [inked(clip(if t.error.len() > 0 { t.error.clone() } else { "error" }, 40), .Bad)]
+            0 => [muted(if t.eta.len() > 0 { "${t.eta} left" } else { "" }), strong(right(percent_of(t.fraction()), 6), .Info)]
+            _ => [strong(percent_of(t.fraction()), group_ink(g))]
+        }
+        s.rows.push(Row { line, right: ends, picked })
+        if g < 3 {
+            let bar: Vec<Bit> = [plain("  ")]
+            bar.append_move(rail(t.fraction(), w - 7, group_ink(g)))
+            s.rows.push(Row { line: bar, picked, more: true })
+        }
+        // On a narrow page there is no side to say it on.
+        if !picked || beside { continue }
+        s.rows.push(Row { line: [muted("  ${progress_size(t.done, t.total)}${if g == 0 { " · ${t.speed} · ${t.peers} peers" } else { "" }} · ${a.dirs.tilde(t.folder)}")], picked, more: true })
+    }
+    s
+}
+
+priv fn files_page(a: App) -> Sheet {
+    let s = Sheet { lit: true, frame: Frame { title: [strong("Files", .Accent)] } }
+    let .Some(t) = a.files_torrent() else { s.empty = nothing("this download is gone", "esc goes back"); return s }
+    s.frame.title = [strong(t.name, .Accent)]
+    s.focus = .Some(a.file_cursor)
+    s.place(a.file_cursor, t.files.len())
+    s.empty = waiting(a, "asking peers for the file list…")
+    s.top.push(Row { line: [inked("  File", .Faint)], right: [inked("Size", .Faint), inked(right("Got", 7), .Faint)] })
+    for i in 0..t.files.len() {
+        let f = t.files[i].clone()
+        let v = is_video(f.name)
+        let frac = if f.length == 0 { 1.0 } else { f.have.to_f64() / f.length.to_f64() }
+        s.rows.push(Row { line: [inked(if v { "▶ " } else { "  " }, .Info), if v { plain(f.name) } else { muted(f.name) }], right: [muted(human_bytes(f.length)), if !f.included { inked(right("–", 7), .Faint) } else if frac >= 1.0 { inked(right("✓", 7), .Good) } else { plain(right(percent_of(frac), 7)) }], picked: i == a.file_cursor })
+    }
+    s
+}
+
+priv fn results_page(a: App, w: u64, h: u64) -> Sheet {
+    let s = Sheet { lit: true }
+    let shown = a.shown_hits()
+    s.frame.title = [strong("“${a.hits_query}”", .Accent)]
+    if a.hits_left > 0 { s.frame.ends.push(inked("${spinner(a.now)} searching  ", .Accent)) }
+    s.frame.ends.push(muted(if a.hits_filter.len() == 0 { "${a.hits.len()} results" } else { "${shown.len()} of ${a.hits.len()}" }))
+    s.place(a.hits_cursor, shown.len())
+    if a.filtering { s.top.push(Row { line: [strong("only  ", .Accent), plain(a.hits_filter), caret()] }) }
+    else if a.hits_filter.len() > 0 { s.top.push(Row { line: [strong("only  ", .Accent), plain(a.hits_filter), muted("   ctrl+f to change")] }) }
+    if a.hits.is_empty() {
+        s.empty = if a.hits_left > 0 { waiting(a, "asking ${a.hits_left} site${if a.hits_left == 1 { "" } else { "s" }}…") }
+            else if a.hits_errors.len() == a.sites.len() { failed("no site answered: ${quiet_errors(a.hits_errors)}") }
+            else { nothing("no results", "/ searches for something else") }
+        return s
+    }
+    s.empty = nothing("none with that in the name", "esc clears the filter")
+    let from = w >= 66
+    if h >= 12 { s.top.push(torrent_heads("Release", .Some(a.hits_sort), from)) }
+    for i in 0..shown.len() {
+        let x = shown[i].clone()
+        let picked = i == a.hits_cursor
+        let open = picked && a.preview.is_some()
+        if picked { s.focus = .Some(s.rows.len()) }
+        let ends: Vec<Bit> = [muted(right(human_bytes(x.size), SIZE_W)), inked(right("${x.seeders}", SEEDS_W), seed_ink(x.seeders))]
+        if from { ends.push(muted("  ${left(x.indexer, FROM_W)}")) }
+        s.rows.push(Row { line: [if open { strong(x.title, .Accent) } else { plain(x.title) }], right: ends, picked: picked && !open })
+        // The files open up under the result they belong to.
+        if picked { if a.preview is .Some(p) { preview_rows(a, mut s, p) } }
+    }
+    s
+}
+
+priv fn preview_rows(a: App, mut s: Sheet, p: Preview) {
+    match p.files {
+        .Failed(e) => { s.add([inked("└ ", .Line), inked("✗ $e", .Bad)]); return }
+        .Ready(_) => ()
+        _ => { s.add([inked("└ ", .Line), inked("${spinner(a.now)} ", .Accent), muted("asking peers for the file list…")]); return }
+    }
+    let files = p.sorted()
+    s.focus = .Some(s.rows.len() + p.cursor)
+    let total: u64 = 0
+    for i in 0..files.len() {
+        let f = files[i].1.clone()
+        total += f.length
+        s.rows.push(Row { line: [inked("├ ", .Line), if is_video(f.name) { plain(f.name) } else { muted(f.name) }], right: [muted(human_bytes(f.length))], picked: i == p.cursor })
+    }
+    s.rows.push(Row { line: [inked("└ ", .Line), muted("${files.len()} file${if files.len() == 1 { "" } else { "s" }}, ${if p.by_size { "biggest first" } else { "by name" }}")], right: [muted(human_bytes(total))] })
+}
+
+priv fn age_name(at: i64, now: i64) -> str { let s = now - at; if s < 86400 { "Last 24 hours" } else if s < 604800 { "This week" } else { "Earlier" } }
+
+priv fn history_page(a: App, beside: bool) -> Sheet {
+    let s = Sheet { lit: true, frame: Frame { title: [strong("History", .Accent)] } }
+    if a.history.is_empty() { s.empty = nothing("nothing yet", "everything you stream or download shows up here"); return s }
+    s.place(a.history_cursor, a.history.len())
+    let now = (a.now / 1_000_000_000).to_i64()
+    let age = ""
+    for i in 0..a.history.len() {
+        let e = a.history[i].clone()
+        let g = age_name(e.at, now)
+        if g != age { if age.len() > 0 { s.blank() }; s.section(g, []); age = g }
+        let picked = i == a.history_cursor
+        if picked { s.focus = .Some(s.rows.len()) }
+        s.rows.push(Row { line: [if e.download { inked("↓ ", .Info) } else { inked("▶ ", .Good) }, plain(e.title)], right: [muted(format_when(e.at, now))], picked })
+        if picked && !beside && e.dest.len() > 0 { s.rows.push(Row { line: [muted("  ${a.dirs.tilde(e.dest)}")], picked, more: true }) }
+    }
+    s
+}
+
+priv fn tv_page(a: App, h: u64) -> Sheet {
+    let s = Sheet { lit: true }
+    if a.tv_manage {
+        s.frame.title = [strong("Playlists", .Accent)]
+        s.empty = nothing("no playlists yet", "press a to add an M3U link or file")
+        if a.config.tv_playlists.is_empty() { return s }
+        s.focus = .Some(a.playlist_cursor)
+        s.place(a.playlist_cursor, a.config.tv_playlists.len())
+        for i in 0..a.config.tv_playlists.len() { s.rows.push(Row { line: [plain(a.config.tv_playlists[i])], picked: i == a.playlist_cursor }) }
+        return s
+    }
+    s.frame.title = [strong("Channels", .Accent)]
+    let .Ready(list) = a.channels else { s.empty = waiting(a, "loading playlists…"); return s }
+    if list.is_empty() {
+        s.empty = if a.config.tv_playlists.is_empty() { nothing("no playlists yet", "press a to add an M3U link or file") } else { nothing("no channels loaded", quiet_errors(a.tv_errors)) }
+        return s
+    }
+    let shown = filter_channels(list, a.tv_filter)
+    s.place(a.tv_cursor, shown.len())
+    if !a.tv_errors.is_empty() { s.frame.ends = [inked("${a.tv_errors.len()} playlist(s) failed", .Bad)] }
+    if a.tv_filtering { s.top.push(Row { line: [strong("only  ", .Accent), plain(a.tv_filter), caret()] }) }
+    else if a.tv_filter.len() > 0 { s.top.push(Row { line: [strong("only  ", .Accent), plain(a.tv_filter)] }) }
+    s.top.push(Row { line: [inked("Channel", .Faint)], right: [inked("Group", .Faint)] })
+    s.empty = nothing("no channel with that name", "esc clears the filter")
+    // Playlists can hold tens of thousands of channels: only the stretch on
+    // screen becomes rows.
+    let room = if h > s.top.len() + 3 { h - s.top.len() - 2 } else { 1 }
+    let from = if a.tv_cursor + 1 > room { a.tv_cursor + 1 - room } else { 0 }
+    for i in from..std.num.min(shown.len(), from + room) {
+        let c = list[shown[i]].clone()
+        s.rows.push(Row { line: [plain(c.name)], right: [muted(c.group)], picked: i == a.tv_cursor })
+    }
+    s
+}
+
+priv fn addons_page(a: App, beside: bool) -> Sheet {
+    let s = Sheet { lit: true, focus: .Some(a.addon_cursor), frame: Frame { title: [strong("Addons", .Accent)] } }
+    s.place(a.addon_cursor, a.addons.len())
+    for i in 0..a.addons.len() {
+        let x = a.addons[i].clone()
+        let picked = i == a.addon_cursor
+        let line = switch_bits(x.enabled)
+        line.push(plain("   "))
+        line.push(if x.enabled { plain(x.name) } else { muted(x.name) })
+        s.rows.push(Row { line, right: [muted(if x.is_core() { "built in" } else { x.capabilities() })], picked })
+        if picked && !beside { s.rows.push(Row { line: [muted(x.manifest_url)], picked, more: true }) }
+    }
+    if !(a.addons.any { x => x.enabled && x.stream }) { s.blank(); s.add([muted("Sources come from torrent search. Press a to add a stream addon.")]) }
+    s
+}
+
+const SETTING_NOTES: [str; 6] = [
+    "What the search box looks through. Torrents go straight to the torrent sites. Titles look in the catalog first, so you pick the film and then a source. ctrl+p switches it while you type.",
+    "What plays the video. Auto takes mpv when it is installed, else VLC. With mpv the time and position show here too.",
+    "The language to fetch subtitles in, or off.",
+    "When an episode has played to the end, the next one starts ten seconds later unless you press esc.",
+    "Where d puts a download. D asks each time, and remembers the folders you used.",
+    "Catalogs, sources and subtitles from other people. Enter opens the list.",
+]
+
+priv fn settings_page(a: App, beside: bool) -> Sheet {
+    let s = Sheet { lit: true, frame: Frame { title: [strong("Settings", .Accent)] } }
+    let rows = a.setting_rows()
+    s.place(a.setting_cursor, rows.len())
+    for i in 0..rows.len() {
+        match i { 0 => s.section("Search", []), 1 => { s.blank(); s.section("Watching", []) }, 4 => { s.blank(); s.section("Downloads and addons", []) }, _ => () }
+        let picked = i == a.setting_cursor
+        if picked { s.focus = .Some(s.rows.len()) }
+        let (name, value) = rows[i].clone()
+        let line: Vec<Bit> = [if picked { plain(left(name, 21)) } else { muted(left(name, 21)) }]
+        if i == 3 { line.append_move(switch_bits(value == "on")) }
+        else if i >= 4 { line.push(plain(value)); line.push(inked("  …", .Accent)) }
+        else { line.push(inked("‹ ", if picked { .Accent } else { .Faint })); line.push(plain(value)); line.push(inked(" ›", if picked { .Accent } else { .Faint })) }
+        s.rows.push(Row { line, picked })
+    }
+    if !beside { s.blank(); s.add([muted("saved to ${a.dirs.tilde(std.path.join(a.dirs.config, "config.json"))}")]) }
+    s
+}
+
+/// Where a download goes: the folders used before, or a look through the rest.
+priv fn folder_page(a: App, beside: bool) -> Sheet {
+    let s = Sheet { lit: true }
+    let .Some(p) = a.picker else { return s }
+    s.frame.title = [strong(if p.browsing { a.dirs.tilde(p.dir) } else { "Download to" }, .Accent)]
+    s.place(p.selected, p.rows.len())
+    if !beside { if a.pending is .Some(x) { s.top.push(Row { line: [bold(x.label), muted("  ${x.note}")] }); s.top.push(Row {}) } }
+    for i in 0..p.rows.len() {
+        if p.rows[i] is .Browse { s.blank() }
+        if i == p.selected { s.focus = .Some(s.rows.len()) }
+        let text = p.label(p.rows[i], a.dirs)
+        let (line, ends) = match p.rows[i] {
+            .Place(_) => (plain(text), muted(if i == 0 { "last used" } else { "used before" }))
+            .Here => (strong("↓ $text", .Accent), plain(""))
+            .Dir(_) => (plain("$text/"), plain(""))
+            _ => (muted(text), plain(""))
+        }
+        s.rows.push(Row { line: [line], right: [ends], picked: i == p.selected })
+    }
+    if p.browsing && !(p.rows.any { r => r is .Dir(_) }) { s.blank(); s.add([muted("no folders in here")]) }
+    s
+}
+
+// The right side
+
+/// What the panel beside the list is called, and its lines, `w` wide.
+priv fn side_of(a: App, w: u64, h: u64) -> (str, Vec<Vec<Bit>>) {
+    let none: (str, Vec<Vec<Bit>>) = ("", [])
+    match a.under() {
+        .Home => if a.typing && a.query.starts_with("/") { none } else if a.home.picked() is .Some(t) { title_side(a, t, w, h) } else { none }
+        .Discover => if a.found.picked() is .Some(t) { title_side(a, t, w, h) } else { none }
+        .Folder => ("This download", folder_side(a, w))
+        .Torrents => if a.picked_torrent() is .Some(t) { ("Details", torrent_side(a, t, w, h, true)) } else { none }
+        .Files => if a.files_torrent() is .Some(t) { ("Details", torrent_side(a, t, w, h, false)) } else { none }
+        .Results => {
+            let shown = a.shown_hits()
+            if a.hits_cursor < shown.len() { ("This torrent", hit_side(shown[a.hits_cursor], w)) } else { none }
+        }
+        .History => if a.history_cursor < a.history.len() { ("Details", entry_side(a, a.history[a.history_cursor], w)) } else { none }
+        .Addons => if a.addon_cursor < a.addons.len() { ("This addon", addon_side(a.addons[a.addon_cursor], w)) } else { none }
+        .Settings => ("About this setting", setting_side(a, w))
+        _ => none
+    }
+}
+
+priv fn title_side(a: App, t: Title, w: u64, h: u64) -> (str, Vec<Vec<Bit>>) {
+    let out = poster_lines(a)
+    if !out.is_empty() { out.push([]) }
+    for l in wrapped_to(t.name, w, 2) { out.push([bold(l)]) }
+    let facts: Vec<str> = []
+    if t.years.len() > 0 { facts.push(t.years.clone()) }
+    if !t.genres.is_empty() {
+        let g = t.genres.clone()
+        g.truncate(3)
+        facts.push(join(g, ", "))
+    }
+    if !facts.is_empty() { out.push([muted(join(facts, " · "))]) }
+    let scores = rating_lines(a, t.id, w)
+    if !scores.is_empty() { out.push([]); out.append_move(scores) }
+    if t.about.trim().len() > 0 && h > out.len() + 2 {
+        out.push([])
+        for l in wrapped_to(t.about, w, h - out.len()) { out.push([plain(l)]) }
+    }
+    (if t.is_series() { "Series" } else { "Film" }, out)
+}
+
+priv fn torrent_side(a: App, t: Torrent, w: u64, h: u64, listed: bool) -> Vec<Vec<Bit>> {
+    let out: Vec<Vec<Bit>> = []
+    let g = t.group()
+    for l in wrapped_to(spaced(t.name), w, 3) { out.push([bold(l)]) }
+    out.push([])
+    out.push([chip(group_name(g), group_ink(g)), muted(if g == 0 && t.eta.len() > 0 { "  ${t.eta} left" } else { "" })])
+    out.push([])
+    let bar = rail(t.fraction(), w - 6, group_ink(g))
+    bar.push(bold(right(percent_of(t.fraction()), 6)))
+    out.push(bar)
+    out.push([])
+    out.push(fact("Size", plain(progress_size(t.done, t.total)), w))
+    if g == 0 { out.push(fact("Speed", plain(t.speed), w)); out.push(fact("Peers", plain("${t.peers}"), w)) }
+    out.push(fact("Folder", plain(a.dirs.tilde(t.folder)), w))
+    if t.error.len() > 0 { out.push([]); for l in wrapped_to(t.error, w, 3) { out.push([inked(l, .Bad)]) } }
+    let files = wanted_files(t)
+    if !listed || files.len() < 2 || h < out.len() + 5 { return out }
+    out.push([])
+    out.push([strong("Files ", .Accent), inked("─".repeat(w - 6), .Track)])
+    let room = std.num.min(files.len(), h - out.len() - 1)
+    for i in 0..room {
+        let f = files[i].clone()
+        let frac = if f.length == 0 { 1.0 } else { f.have.to_f64() / f.length.to_f64() }
+        let name = left(leaf(f.name), w - 6)
+        out.push([if is_video(f.name) { plain(name) } else { muted(name) }, if frac >= 1.0 { inked(right("✓", 6), .Good) } else { muted(right(percent_of(frac), 6)) }])
+    }
+    if room < files.len() { out.push([muted("and ${files.len() - room} more")]) }
+    out
+}
+
+priv fn hit_side(h: Hit, w: u64) -> Vec<Vec<Bit>> {
+    let out: Vec<Vec<Bit>> = []
+    for l in wrapped_to(spaced(h.title), w, 5) { out.push([bold(l)]) }
+    out.push([])
+    out.push(fact("Size", plain(human_bytes(h.size)), w))
+    out.push(fact("Seeding", strong("${h.seeders}", seed_ink(h.seeders)), w))
+    out.push(fact("Downloading", plain("${h.leechers}"), w))
+    out.push(fact("From", plain(h.indexer), w))
+    out.push([])
+    for (k, what) in [("enter", "stream it now"), ("d", "download it"), ("f", "look at the files")] { out.push([strong(left(k, 7), .Accent), muted(what)]) }
+    out
+}
+
+priv fn entry_side(a: App, e: Entry, w: u64) -> Vec<Vec<Bit>> {
+    let out: Vec<Vec<Bit>> = []
+    for l in wrapped_to(spaced(e.title), w, 4) { out.push([bold(l)]) }
+    out.push([])
+    out.push([chip(if e.download { "Downloaded" } else { "Streamed" }, if e.download { .Info } else { .Good })])
+    out.push([])
+    out.push(fact("When", plain(format_when(e.at, (a.now / 1_000_000_000).to_i64())), w))
+    if e.dest.len() > 0 { out.push(fact("Folder", plain(a.dirs.tilde(e.dest)), w)) }
+    out.push([])
+    for (k, what) in [("enter", "stream it again"), ("d", "download it"), ("x", "forget it")] { out.push([strong(left(k, 7), .Accent), muted(what)]) }
+    out
+}
+
+priv fn addon_side(x: Addon, w: u64) -> Vec<Vec<Bit>> {
+    let out: Vec<Vec<Bit>> = [[bold(x.name)], [], switch_bits(x.enabled), []]
+    out.push([muted("Gives you")])
+    for (on, what) in [(x.catalog, "lists and search"), (x.meta, "details about titles"), (x.stream, "sources to play"), (x.subtitles, "subtitles")] { if on { out.push([inked("✓ ", .Good), plain(what)]) } }
+    out.push([])
+    out.push([muted("Comes from")])
+    out.push([plain(tail(base_url(x.manifest_url), w))])
+    if x.is_core() { out.push([]); for l in wrapped("Built in: search and browsing need it, so it stays on.", w) { out.push([muted(l)]) } }
+    out
+}
+
+priv fn setting_side(a: App, w: u64) -> Vec<Vec<Bit>> {
+    let out: Vec<Vec<Bit>> = []
+    for l in wrapped(SETTING_NOTES[std.num.min(a.setting_cursor, 5)], w) { out.push([plain(l)]) }
+    out.push([])
+    out.push([muted("Saved in")])
+    out.push([muted(tail(a.dirs.tilde(std.path.join(a.dirs.config, "config.json")), w))])
+    out
+}
+
+/// What is about to be downloaded, and exactly where it lands.
+priv fn folder_side(a: App, w: u64) -> Vec<Vec<Bit>> {
+    let out: Vec<Vec<Bit>> = []
+    let .Some(p) = a.picker else { return out }
+    let .Some(x) = a.pending else { return out }
+    for l in wrapped_to(spaced(x.label), w, 4) { out.push([bold(l)]) }
+    if x.note.len() > 0 { out.push([muted(x.note)]) }
+    out.push([])
+    out.push([muted("Saved in")])
+    out.push([plain(tail(a.dirs.tilde(p.target()), w))])
+    out.push([inked("└ ", .Accent), plain(clip("${safe_dir_name(x.label)}/", w - 2))])
+    out
+}
+
+// Popups
+
+const HELP: [(str, str); 53] = [
+    ("Anywhere", ""), ("1 to 6", "the tabs"), ("H ctrl+h", "history"), ("J ctrl+j", "downloads"), ("/", "search, from any screen"), (":", "commands, like /favorites or /tv"), ("q", "quit"), ("", "")
+    ("Search", ""), ("tab", "finish a command, or into the list"), ("ctrl+p", "switch between titles and torrents"), ("", "")
+    ("Lists of titles", ""), ("j k ↑ ↓", "move"), ("g G", "first, last"), ("enter", "open the title"), ("f", "favorite, or not any more"), ("d D", "download a film (D picks the folder)"), ("tab b", "next list"), ("", "")
+    ("A title", ""), ("enter", "sources for the episode, then play one"), ("d D", "download the source"), ("S", "sources for the whole season"), ("t", "search the torrent sites for it"), ("m", "copy the magnet"), ("r", "look for sources again"), ("esc", "back"), ("", "")
+    ("Torrent search", ""), ("enter", "stream"), ("f", "look at the files"), ("ctrl+f", "filter by name"), ("o", "sort: seeders, name, size"), ("d D m", "download, magnet"), ("", "")
+    ("Downloads", ""), ("enter", "files"), ("p", "play every file in order"), ("a", "add a magnet link, URL or .torrent"), ("space", "pause, resume"), ("d D", "remove, keeping or deleting the files"), ("Q", "quit without asking"), ("", "")
+    ("Up next", ""), ("enter", "play the next episode now"), ("esc", "don't play it"), ("", "")
+    ("Commands", ""), ("/letterboxd", "<username>: your public watchlist"), ("/tv", "live TV from M3U playlists"), ("/addons", "stream and subtitle addons"), ("/settings", "player, subtitles, folders")
+]
+
+priv fn put_popup(a: App, w: u64, h: u64, mut v: tui.View<Msg>) {
+    if a.help { put_help(a, w, h, mut v); return }
+    if a.links is .Some(l) {
+        let pw = std.num.min(w - 4, 100)
+        let lines: Vec<Vec<Bit>> = []
+        for (kind, link) in l.items {
+            let key = ""
+            std.text.push_scalar(mut key, kind.key())
+            if !lines.is_empty() { lines.push([]) }
+            lines.push(choice(key, kind.name(), "", lines.is_empty(), .Accent, pw - 2))
+            lines.push([muted("        ${clip(link, pw - 12)}")])
+        }
+        let foot = key_bits("enter", "copies the first   ")
+        foot.append_move(key_bits("esc", "closes"))
+        put_dialog(Frame { title: [strong("Copy a link", .Accent)], ends: [muted(clip(l.title, pw / 2))], foot, ink: .Accent }, lines, pw, mut v)
+        return
+    }
+    match a.screen {
+        .Quit => {
+            let n = a.unfinished()
+            let pw = std.num.min(w - 2, 62)
+            put_dialog(Frame { title: [strong("Quit torflix?", .Accent)], ink: .Accent }, [
+                [bold("   $n download${if n == 1 { "" } else { "s" }} still going")], []
+                choice("y", "quit, keep downloading", "in the background", false, .Accent, pw - 2)
+                choice("n", "quit and pause", "until next time", false, .Accent, pw - 2)
+                choice("esc", "stay", "", false, .Accent, pw - 2)
+            ], pw, mut v)
+        }
+        .Delete => {
+            let pw = std.num.min(w - 2, 66)
+            // Deleting the files is the one that can't be undone.
+            let ink = if a.delete_choice == 1 { Ink.Bad } else { Ink.Accent }
+            let lines: Vec<Vec<Bit>> = []
+            if a.picked_torrent() is .Some(t) {
+                for l in wrapped_to(spaced(t.name), pw - 8, 2) { lines.push([bold("   $l")]) }
+                lines.push([muted("   ${human_bytes(t.total)} · ${a.dirs.tilde(t.folder)}")])
+            }
+            lines.push([])
+            lines.push(choice("y", "remove it, keep the files", "", a.delete_choice == 0, .Accent, pw - 2))
+            lines.push(choice("d", "remove it and delete the files", "for good", a.delete_choice == 1, .Bad, pw - 2))
+            lines.push(choice("esc", "leave it alone", "", a.delete_choice == 2, .Accent, pw - 2))
+            put_dialog(Frame { title: [strong("Remove this download?", ink)], ink }, lines, pw, mut v)
+        }
+        .Input => {
+            let pw = std.num.min(w - 4, 90)
+            let (title, note) = match a.input_for {
+                .Torrent => ("Add a torrent", "a magnet link, a URL, or the path of a .torrent file")
+                .Playlist => ("Add a playlist", "an M3U link, or the path of a file")
+                .Addon => ("Install an addon", "its manifest URL, as Stremio addons give it")
+                .DownloadDir => ("Download folder", "a path, or nothing for the usual one")
+                .DownloadTo => ("Download into", "the path of a folder; it's made if it isn't there")
+            }
+            let foot = key_bits("enter", "goes ahead   ")
+            foot.append_move(key_bits("esc", "cancels"))
+            put_dialog(Frame { title: [strong(title, .Accent)], foot, ink: .Accent }, [[muted("  $note")], [], [strong("  › ", .Accent), plain(tail(a.input, pw - 10)), caret()]], pw, mut v)
+        }
+        _ => ()
+    }
+}
+
+priv fn put_help(a: App, w: u64, h: u64, mut v: tui.View<Msg>) {
+    // Two columns when one would run off the bottom.
+    let n = HELP.len()
+    let split = n
+    if n + 6 > h && w >= 118 { split = n / 2; while split < n && HELP[split].0.len() > 0 { split += 1 }; split += 1 }
+    let pw = std.num.min(w - 2, if split < n { 116 } else { 62 })
+    let col = if split < n { (pw - 8) / 2 } else { pw - 6 }
+    let lines: Vec<Vec<Bit>> = []
+    for i in 0..split {
+        let l: Vec<Bit> = [plain("  ")]
+        l.append_move(help_bits(i, col))
+        if split < n && i + split < n { l.push(plain("  ")); l.append_move(help_bits(i + split, col)) }
+        lines.push(l)
+    }
+    // j and k scroll what a short terminal can't show at once.
+    let room = h - 6
+    let more = lines.len() > room
+    let from = if more { std.num.min(a.help_at, lines.len() - room) } else { 0 }
+    let foot: Vec<Bit> = if more { key_bits("j k", "scroll   ") } else { [] }
+    foot.push(muted("any key closes this"))
+    put_dialog(Frame { title: [strong("Keys", .Accent)], foot, ink: .Accent }, lines[from..std.num.min(lines.len(), from + room)].to_vec(), pw, mut v)
+}
+
+/// One line of the help, `w` wide: a heading with its rule, or a key and what it does.
+priv fn help_bits(i: u64, w: u64) -> Vec<Bit> {
+    let (k, d) = HELP[i].clone()
+    if d.len() == 0 { return if k.len() == 0 { [plain(" ".repeat(w))] } else { [strong("$k ", .Accent), inked("─".repeat(w - wide(k) - 1), .Track)] } }
+    [bold("  ${left(k, 12)}"), muted(left(d, w - 14))]
+}
+
+pub fn draw(a: App, mut v: tui.View<Msg>) {
+    let (cols, rows) = (v.width().to_u64(), v.height().to_u64())
+    if cols < 44 || rows < 8 { v.text("terminal too small", .{ foreground: Ink.Accent.color() }); return }
+    let g = box_of(a, cols, rows)
+    let w = g.w
+    v.col(tui.Box { padding: tui.Insets.xy(1, 0), width: .Fill, height: .Fill, align: .Center }) { mut v =>
+        let (top, rule) = header(a, w)
+        put_line(mut v, top, w)
+        put_line(mut v, rule, w)
+        let empty: (str, Vec<Vec<Bit>>) = ("", [])
+        let (name, side) = if g.side > 0 { side_of(a, g.side - 4, g.h - 2) } else { empty }
+        let beside = !side.is_empty()
+        let lw = if beside { w - g.side - 1 } else { w }
+        let page = sheet_lines(page_of(a, lw, g.h, beside), lw, g.h)
+        let panel: Vec<Vec<Bit>> = if beside { framed(Frame { title: [muted(name)] }, inset(side), g.side, g.h) } else { [] }
+        for y in 0..g.h {
+            let line = if y < page.len() { page[y].clone() } else { [] }
+            if beside { line.push(plain(" ")); line.append_move(panel[y].clone()) }
+            put_line(mut v, line, w)
+        }
+        let tall = strip_rows(a, rows)
+        if tall > 0 { for l in strip(a, w, tall == 3) { put_line(mut v, l, w) } }
+        // The strip says it already.
+        let status = if tall > 0 && (a.up_next.is_some() || a.status.starts_with("▶")) { muted("") } else { footer_status(a) }
+        let keys = hints(a)
+        while keys.len() > 1 && keys_wide(keys) + std.num.min(wide(status.text), w / 2) + 3 > w { let _ = keys.remove(keys.len() - 2) ?? break }
+        let used = std.num.min(keys_wide(keys), w)
+        let line: Vec<Bit> = [plain(" ")]
+        for (k, what) in keys { line.append_move(key_bits(k, what)); line.push(plain("   ")) }
+        // Keys first, where the eye is; what just happened goes opposite.
+        let bottom = fitted(line, used, false, .Plain)
+        let said = clip(status.text, w - used - std.num.min(1, w - used))
+        bottom.push(plain(" ".repeat(w - used - wide(said))))
+        bottom.push(inked(said, status.ink))
+        put_line(mut v, bottom, w)
+    }
+    put_popup(a, cols, rows, mut v)
+}
+
+priv fn keys_wide(keys: Vec<(str, str)>) -> u64 {
+    let n: u64 = 1
+    for (k, what) in keys { n += wide(k) + wide(what) + 4 }
+    n
+}
+
+
+/// Which sources had nothing to say, without repeating why for each.
+pub fn quiet_errors(errors: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for e in errors { out.push(std.text.replace(e, "could not reach ", "")) }
+    join(out, ", ")
+}

@@ -1,0 +1,123 @@
+/// Choosing where a download goes. The folders used before come first, so most
+/// of the time it's one key; from there, any other folder can be looked up.
+namespace torflix
+
+const MAX_FOLDERS: u64 = 2000
+
+@derive(Eq)
+pub enum PickRow {
+    /// A folder used before: download into it.
+    Place(str)
+    /// Go looking for another one.
+    Browse
+    Type
+    /// Download into the folder being shown.
+    Here
+    Up
+    Dir(str)
+}
+
+pub struct Picker {
+    /// The usual folder, or the one being looked through.
+    pub dir: str
+    pub places: Vec<str> = []
+    pub browsing: bool = false
+    pub rows: Vec<PickRow> = []
+    pub selected: u64 = 0
+}
+
+/// What picking a row comes to.
+pub enum Picked { Nothing, Folder(str), Typed }
+
+pub fn leaf(p: str) -> str { try { std.path.file_name(p)? } catch { _ => p.clone() } }
+
+/// Starts with the usual folder, then those used before it.
+pub fn Picker.open(usual: str, recents: Vec<str>) -> Picker {
+    let p = Picker { dir: usual.clone(), places: [usual.clone()] }
+    for r in recents { if !(p.places.any { x => x == r }) { p.places.push(r.clone()) } }
+    p.home()
+    p
+}
+
+/// Back to the folders used before.
+pub fn Picker.home(mut p: Picker) {
+    p.browsing = false
+    p.dir = p.places[0].clone()
+    p.rows = []
+    for x in p.places { p.rows.push(.Place(x.clone())) }
+    p.rows.push(.Browse)
+    p.rows.push(.Type)
+    p.selected = 0
+}
+
+priv fn subfolders(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => [] }
+    for e in entries {
+        if e.name.starts_with(".") || out.len() == MAX_FOLDERS { continue }
+        let path = std.path.join(dir, e.name)
+        let folder = match e.kind {
+            .Dir => true
+            .Symlink => try { std.sys.Fs.stat(path)?.kind is .Dir } catch { _ => false }
+            _ => false
+        }
+        if folder { out.push(path) }
+    }
+    out.sort_by { a, b => std.Ord.cmp(std.text.lower(a), std.text.lower(b)) }
+    out
+}
+
+pub fn Picker.go(mut p: Picker, dir: str) needs { std.sys.Fs } {
+    p.browsing = true
+    p.dir = dir.clone()
+    p.selected = 0
+    let rows: Vec<PickRow> = [.Here]
+    if p.dir != "/" && !(std.os.windows() && p.dir.len() == 3) { rows.push(.Up) }
+    // The other drives are nowhere above this one, so they are listed at the top.
+    if std.os.windows() && p.dir.len() == 3 {
+        for l in ["C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z"] {
+            if "$l:/" != p.dir && exists("$l:/") { rows.push(.Dir("$l:/")) }
+        }
+    }
+    for d in subfolders(p.dir) { rows.push(.Dir(d.clone())) }
+    p.rows = rows
+}
+
+/// Act on the highlighted row.
+pub fn Picker.enter(mut p: Picker) -> Picked needs { std.sys.Fs } {
+    match p.rows[p.selected].clone() {
+        .Place(x) => return .Folder(x.clone())
+        .Here => return .Folder(p.dir.clone())
+        .Type => return .Typed
+        .Browse => { let at = p.dir.clone(); p.go(at) }
+        .Up => p.up()
+        .Dir(d) => p.go(d)
+    }
+    .Nothing
+}
+
+/// Up to the parent folder, keeping the one just left highlighted.
+pub fn Picker.up(mut p: Picker) needs { std.sys.Fs } {
+    if !p.browsing { return }
+    let was = p.dir.clone()
+    let parent = try { std.path.parent(was)? } catch { _ => return }
+    if parent == was || parent.len() == 0 { return }
+    p.go(parent)
+    if p.rows.find_index({ r => r == PickRow.Dir(was.clone()) }) is .Some(i) { p.selected = i }
+}
+
+/// The folder the highlighted row would download into.
+pub fn Picker.target(p: Picker) -> str {
+    match p.rows[p.selected] { .Place(x) => x.clone(), .Dir(x) => x.clone(), _ => p.dir.clone() }
+}
+
+pub fn Picker.label(p: Picker, row: PickRow, d: Dirs) -> str {
+    match row {
+        .Place(x) => d.tilde(x)
+        .Browse => "Another folder…"
+        .Type => "Type a path…"
+        .Here => "Download here"
+        .Up => "↑ Up a folder"
+        .Dir(x) => leaf(x)
+    }
+}

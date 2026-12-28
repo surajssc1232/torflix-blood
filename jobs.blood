@@ -1,0 +1,366 @@
+/// What the screen asks the background for, and what comes back.
+namespace torflix
+
+pub enum Load<T> {
+    Idle
+    Loading
+    Failed(str)
+    Ready(T)
+}
+
+/// Replies carry the number of the request they answer, so one that arrives
+/// after the screen has moved on is dropped.
+pub enum Job {
+    Poster(PictureJob)
+    Browse { seq: u64, index: u64 }
+    Watchlist { seq: u64, user: str, force: bool }
+    Find { seq: u64, query: str, addons: Vec<Addon> }
+    Open { seq: u64, title: Title, addons: Vec<Addon> }
+    Streams { seq: u64, title: Title, season: u64, episode: u64, addons: Vec<Addon>, seasons: Vec<Season> }
+    Search { seq: u64, site: str, query: str }
+    Peek { seq: u64, target: str }
+    Tv { seq: u64, sources: Vec<str> }
+    Install { url: str }
+    Download { target: str, label: str, dest: str, file: Option<u64>, want: Option<Want> }
+    /// POST to the engine, then say `done`.
+    Engine { path: str, done: str }
+    Tidy { root: str }
+    Copy { text: str, what: str }
+    /// What is known of these titles' ratings already.
+    Scores(Vec<Title>)
+}
+
+/// Small lookups that fill in rows already on screen.
+pub enum Side {
+    Rate(Title)
+    Match(Title)
+    /// A list at a time, which takes one lookup of where their pages are.
+    Tomatoes(Vec<Title>)
+}
+
+pub enum Msg {
+    Tick(u64)
+    Status(str)
+    Engine(bool)
+    Poster { key: str, art: Art }
+    /// Nothing but a turn of the loop, once the frame before is out.
+    Nudge
+    Torrents(Vec<Torrent>)
+    Titles { seq: u64, list: Load<Vec<Title>> }
+    Opened { seq: u64, details: Load<Details> }
+    Streams { seq: u64, streams: Vec<Stream>, errors: Vec<str>, done: bool }
+    Hits { seq: u64, hits: Vec<Hit>, error: str }
+    Files { seq: u64, files: Load<Vec<TorrentFile>> }
+    Tv { seq: u64, channels: Vec<TvChannel>, errors: Vec<str> }
+    Installed(Addon)
+    /// No clipboard program took it: ask the terminal to.
+    Clip { text: str, what: str }
+    Rated { id: str, score: f64 }
+    Tomatoes { id: str, scores: Tomato }
+    Saved(SavedScores)
+    Matched { id: str, title: Option<Title> }
+    Staged { gen: u64, stage: Stage, torrent: Option<u64> }
+    Heard { gen: u64, player: PlayerState }
+    /// The player closed; `finished` when it was watched to the end this time.
+    Closed { gen: u64, finished: bool }
+    /// To be done once what is playing has closed.
+    Later(Job)
+}
+
+pub fn tell(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, move msg: Msg) needs { terminal.TermWakeSys } {
+    let _ = inbox.send(move msg)
+    let _ = waker.wake()
+}
+
+pub fn pause_ms(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000 }) }
+
+/// Streams for one episode or a film; for a series, episode 0 is the whole
+/// season, packs only. What there is so far is sent after each addon and site
+/// answers, so a slow site doesn't hold the rest back.
+priv fn find_streams(own: Setup, seq: u64, t: Title, season: u64, episode: u64, addons: Vec<Addon>, seasons: Vec<Season>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
+    needs { http.Client, Native, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+    let pack = t.is_series() && episode == 0
+    let streams: Vec<Stream> = []
+    let errors: Vec<str> = []
+    for a in addons {
+        if !a.enabled || !a.stream { continue }
+        try { streams.append_move(fetch_streams(a, t, season, episode)?) } catch { Fault { msg } => errors.push("${a.name}: $msg") }
+    }
+    if pack { streams = season_packs(streams, season, seasons) }
+    rank_streams(mut streams)
+    // Packs are scarcer than episodes, so the torrent sites are asked for those
+    // even when an addon had something.
+    if !streams.is_empty() && !pack {
+        tell(inbox, waker, move .Streams { seq, streams, errors, done: true })
+        return
+    }
+    let query = indexer_query(t, season, episode)
+    // When nothing fits, once more by name alone: not every release numbers
+    // its episodes or gives its year the usual way.
+    let wider = query != t.name
+    let sites = search_sites(own)
+    let n = sites.len()
+    let found = std.sync.Channel.new<std.Result<Vec<Hit>, str>>(0)
+    defer std.sync.Channel.release(found)
+    scope {
+        let asks = fork { std.tasks.for_n_bounded(n, n) { i =>
+            let r: std.Result<Vec<Hit>, str> = try { .Ok(search_site(own, sites[i], query)?) } catch { Fault { msg } => .Err(msg.clone()) }
+            let _ = found.send(move r)
+        } }
+        let hits: Vec<Hit> = []
+        for i in 0..n {
+            match move found.recv_timeout(std.u64.MAX) {
+                .Ok(.Ok(more)) => merge_hits(mut hits, move more)
+                .Ok(.Err(why)) => errors.push(why.clone())
+                .Err(_) => ()
+            }
+            let all = streams.clone()
+            all.append_move(streams_from_hits(hits, t, season, episode))
+            rank_streams(mut all)
+            if i + 1 == n && all.is_empty() && wider {
+                // A remake's episodes can crowd out the original's: the year sorts them.
+                let dated = if t.is_series() && t.year().len() > 0 { "${t.name} ${t.year()}" } else { "" }
+                for (site, q) in [("Knaben", t.name.clone()), ("Knaben", dated.clone()), ("TPB", t.name.clone()), ("TorrentsCSV", dated.clone()), ("Prowlarr", t.name.clone()), ("Jackett", t.name.clone())] {
+                    if q.len() == 0 || !(sites.any { s => s == site }) { continue }
+                    try { merge_hits(mut hits, search_site(own, site, q)?) } catch { _ => () }
+                }
+                all = streams_from_hits(hits, t, season, episode)
+                if all.is_empty() { all = batches_from_hits(hits, t, season, episode, seasons) }
+            }
+            tell(inbox, waker, move .Streams { seq, streams: all, errors: errors.clone(), done: i + 1 == n })
+        }
+        let _ = std.tasks.Task.join(move asks)
+    }
+}
+
+/// Gather finished downloads that were unpacked loose into the download folder
+/// into a folder each. What is still downloading is left alone.
+priv fn tidy(base: str, root: str) -> str needs { http.Client, std.sys.Fs } fails { Fault } {
+    let moved: u64 = 0
+    let unfinished: u64 = 0
+    for t in list_torrents(base)? {
+        let full = torrent_details(base, t.id)?
+        if full.folder != root { continue }
+        read_stats(mut full, engine_get(base, "/torrents/${t.id}/stats/v1")?)
+        if !full.finished { unfinished += 1; continue }
+        let n = try { move_into_folder(root, std.path.join(root, safe_dir_name(full.name)), full.files)? } catch { _ => fail Fault { msg: "couldn't move ${full.name}" } }
+        if n == 0 { continue }
+        // Left registered, the engine would keep re-creating the old loose files.
+        engine_post(base, "/torrents/${t.id}/forget")?
+        moved += 1
+    }
+    let waiting = if unfinished > 0 { ", $unfinished still downloading: run /tidy again when done" } else { "" }
+    if moved == 0 && unfinished == 0 { "✓ already tidy" } else { "✓ tidied $moved$waiting" }
+}
+
+/// False when it's being streamed: the engine keeps one copy of a torrent, and that
+/// one goes away with the player, so the download has to wait until then.
+priv fn download(d: Dirs, base: str, target: str, dest: str, picked: Option<u64>, want: Option<Want>, adds: std.sync.Channel<u64>) -> bool needs { http.Client, std.sys.Fs, std.sys.Clock } fails { Fault } {
+    // Asked for on the way in, the engine may still be starting.
+    for _ in 0..80u64 { if engine_up(base) { break } else { pause_ms(250) } }
+    let _ = adds.recv_timeout(std.u64.MAX)
+    defer { let _ = adds.send(1) }
+    // Looked up before adding, so a batch without the episode isn't fetched whole.
+    let file = picked
+    if file.is_none() { if want is .Some(w) {
+        file = episode_file(peek_torrent(base, target)?, w)
+        if file.is_none() { fail no_episode(w) }
+    } }
+    let id = add_torrent(base, target, dest, file)?
+    let now = torrent_details(base, id)?
+    if is_temp_folder(d, now.folder) { return false }
+    let .Some(i) = file else { return true }
+    // The folder is another one when the torrent was already here: leave that be.
+    if now.folder == dest && (now.files.any { f => f.included && f.name != now.files[i].name }) { narrow_to(base, id, i)? }
+    true
+}
+
+/// Do one job and send what came of it.
+pub fn work(job: Job, own: Setup, adds: std.sync.Channel<u64>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
+    needs { http.Client, std.sys.Fs, std.sys.Process, Native, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+    let (d, base) = (own.dirs.clone(), own.base.clone())
+    match job {
+        .Poster(p) => tell(inbox, waker, move .Poster { key: p.key.clone(), art: make_art(d, p) })
+        .Browse { seq, index } => {
+            let list: Load<Vec<Title>> = try { .Ready(fetch_browse(index)?) } catch { Fault { msg } => .Failed(msg.clone()) }
+            tell(inbox, waker, move .Titles { seq, list })
+        }
+        .Watchlist { seq, user, force } => {
+            let list: Load<Vec<Title>> = try { .Ready(fetch_watchlist(d, user, force)?) } catch { Fault { msg } => .Failed(msg.clone()) }
+            tell(inbox, waker, move .Titles { seq, list })
+        }
+        .Find { seq, query, addons } => {
+            let all: Vec<Title> = []
+            let last = "no search addon is enabled, check /addons"
+            for a in addons {
+                if !a.enabled || !a.catalog { continue }
+                let films: Vec<Title> = try { fetch_titles(a, "movie", query)? } catch { Fault { msg } => { last = msg.clone(); [] } }
+                let shows: Vec<Title> = try { fetch_titles(a, "series", query)? } catch { Fault { msg } => { last = msg.clone(); [] } }
+                if !films.is_empty() || !shows.is_empty() { last = "" }
+                all.append_move(interleave(films, shows))
+            }
+            dedup_titles(mut all)
+            rank_by_title(query, mut all)
+            let list: Load<Vec<Title>> = if all.is_empty() && last.len() > 0 { .Failed(last) } else { .Ready(all) }
+            tell(inbox, waker, move .Titles { seq, list })
+        }
+        .Open { seq, title, addons } => {
+            let details: Load<Details> = try { .Ready(fetch_details(addons, title.kind, title.id)?) } catch { Fault { msg } => .Failed(msg.clone()) }
+            tell(inbox, waker, move .Opened { seq, details })
+        }
+        .Streams { seq, title, season, episode, addons, seasons } => find_streams(own, seq, title, season, episode, addons, seasons, inbox, waker)
+        .Search { seq, site, query } => {
+            let error = ""
+            let hits: Vec<Hit> = try { search_site(own, site, query)? } catch { Fault { msg } => { error = msg.clone(); [] } }
+            tell(inbox, waker, move .Hits { seq, hits, error })
+        }
+        .Peek { seq, target } => {
+            let files: Load<Vec<TorrentFile>> = try { .Ready(peek_torrent(base, target)?) } catch { Fault { msg } => .Failed(msg.clone()) }
+            tell(inbox, waker, move .Files { seq, files })
+        }
+        .Tv { seq, sources } => {
+            let channels: Vec<TvChannel> = []
+            let errors: Vec<str> = []
+            for s in sources {
+                try { channels.append_move(fetch_playlist(d, s)?) } catch { Fault { msg } => errors.push(msg.clone()) }
+            }
+            tell(inbox, waker, move .Tv { seq, channels, errors })
+        }
+        .Install { url } => {
+            let msg: Msg = try { .Installed(fetch_addon(url)?) } catch { Fault { msg } => .Status("✗ $msg") }
+            tell(inbox, waker, move msg)
+        }
+        .Download { target, label, dest, file, want } => {
+            let said = try {
+                if download(d, base, target, dest, file, want, adds)? { "✓ downloading $label → ${d.tilde(dest)}" }
+                else { tell(inbox, waker, move .Later(.Download { target: target.clone(), label: label.clone(), dest: dest.clone(), file, want })); "$label is playing: it downloads once the player closes" }
+            } catch { Fault { msg } => "✗ $label: $msg" }
+            tell(inbox, waker, move .Status(said))
+        }
+        .Engine { path, done } => {
+            let said = try { engine_post(base, path)?; done.clone() } catch { Fault { msg } => "✗ $msg" }
+            tell(inbox, waker, move .Status(said))
+        }
+        .Tidy { root } => {
+            let said = try { tidy(base, root)? } catch { Fault { msg } => "✗ tidy: $msg" }
+            tell(inbox, waker, move .Status(said))
+        }
+        .Scores(titles) => tell(inbox, waker, move .Saved(saved_scores(d, titles)))
+        .Copy { text, what } => {
+            if copy_text(own.clipboard, text) { tell(inbox, waker, move .Status("✓ $what copied")) }
+            else { tell(inbox, waker, move .Clip { text: text.clone(), what: what.clone() }) }
+        }
+    }
+}
+
+pub fn side_work(job: Side, d: Dirs, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
+    needs { http.Client, std.sys.Fs, Native, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+    match job {
+        .Rate(t) => {
+            // A site that fails leaves what was known.
+            let score = try { fetch_rating(d, t)?.score } catch { _ => -1.0 }
+            tell(inbox, waker, move .Rated { id: t.id.clone(), score })
+        }
+        .Tomatoes(titles) => {
+            let pages = fetch_tomato_pages(titles)
+            let n = titles.len()
+            let _ = std.tasks.for_n_bounded(n, 6) { i =>
+                let t = titles[i].clone()
+                let scores = try { fetch_tomatoes(d, t, pages.get(t.id) ?? "")? } catch { _ => Tomato { audience: -1 } }
+                tell(inbox, waker, move .Tomatoes { id: t.id.clone(), scores })
+            }
+        }
+        .Match(film) => {
+            let title: Option<Title> = try { .Some(match_film(d, film)?) } catch { _ => .None }
+            tell(inbox, waker, move .Matched { id: film.id.clone(), title })
+        }
+    }
+}
+
+/// Hand text to the desktop's clipboard tool. wl-copy and xclip stay behind to
+/// serve it, so one still running after a moment has taken it.
+pub fn copy_text(tools: Vec<Vec<str>>, text: str) -> bool needs { std.sys.Process } {
+    for t in tools {
+        let cmd = std.sys.command(t[0])
+        for i in 1..t.len() { std.sys.arg(mut cmd, t[i]) }
+        try {
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+            let ok = try { child.write_all(std.bytes.of_str(text).view_of())?; true } catch { _ => false }
+            child.close_stdin()
+            let ended: Option<std.sys.Exit> = try { child.wait_within(400_000_000)? } catch { _ => .None }
+            match std.sys.IoChild.detach(move child) {
+                .Ok(_) => ()
+                .Err(std.sys.IoDetachError { child: left, .. }) => std.sys.IoChild.abort(move left)
+            }
+            let failed = match ended { .Some(e) => !(e is .Code(0)), .None => false }
+            if ok && !failed { return true }
+        } catch { _ => () }
+    }
+    false
+}
+
+/// Keeps the downloads page current, and the engine alive, once a second.
+pub fn watch_engine(own: Setup, downloads: str, shared: bool, stop: std.sync.Channel<Job>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
+    needs { http.Client, std.sys.Fs, Native, std.sys.Clock, terminal.TermWakeSys } {
+    let (d, base) = (own.dirs.clone(), own.base.clone())
+    let known: Vec<Torrent> = []
+    let first = true
+    let retry_at: i64 = 0
+    let misses: u64 = 0
+    let started = false
+    while !stop.is_closed() {
+        let now = std.sys.Clock.wall().ns
+        try {
+            let list = list_torrents(base)?
+            misses = 0
+            if first {
+                first = false
+                // Another torflix-blood may be streaming through this engine.
+                if !shared { clear_leftovers(d, base); list = list_torrents(base)? }
+                if !started && !shared && !list.is_empty() { tell(inbox, waker, move .Status("connected to the background engine, downloads kept going while torflix was closed")) }
+            }
+            let rows: Vec<Torrent> = []
+            for t in list {
+                try {
+                    let full = match known.find_index({ k => k.id == t.id && k.info_hash == t.info_hash && !k.files.is_empty() }) {
+                        .Some(i) => Torrent { id: t.id, name: known[i].name.clone(), info_hash: t.info_hash.clone(), folder: known[i].folder.clone(), files: known[i].files.clone() }
+                        .None => torrent_details(base, t.id)?
+                    }
+                    if full.name.len() == 0 { full.name = t.name.clone() }
+                    read_stats(mut full, engine_get(base, "/torrents/${t.id}/stats/v1")?)
+                    rows.push(full)
+                } catch { _ => rows.push(t.clone()) }
+            }
+            known = rows.clone()
+            tell(inbox, waker, move .Engine(true))
+            tell(inbox, waker, move .Torrents(rows))
+        } catch {
+            _ => {
+                misses += 1
+                // One slow answer is only a busy moment. A torflix left in the
+                // background gets longer: it may only just be starting its engine.
+                let gone = !engine_here() && (if daemon_running(d) { misses >= 10 } else { first || misses >= 3 })
+                if misses >= 5 { tell(inbox, waker, move .Engine(false)) }
+                if gone && now >= retry_at {
+                    try {
+                        start_engine(own, downloads)?
+                        if !first { tell(inbox, waker, move .Status("the engine went away, started it again: downloads resumed")) }
+                        started = true
+                        // The torflix that had the engine may have closed: this is the one open now.
+                        let _ = lock_path(app_lock(d))
+                        continue
+                    } catch {
+                        Fault { msg } => { tell(inbox, waker, move .Engine(false)); tell(inbox, waker, move .Status("✗ $msg")) }
+                    }
+                    retry_at = std.sys.Clock.wall().ns + 5_000_000_000
+                }
+            }
+        }
+        // The clock on screen moves four times a second.
+        for _ in 0..4u64 {
+            tell(inbox, waker, move .Tick(std.sys.Clock.wall().ns.to_u64()))
+            pause_ms(250)
+            if stop.is_closed() { return }
+        }
+    }
+}

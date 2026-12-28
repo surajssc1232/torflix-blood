@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/torflix
+/torflix-blood
+/bin/
+/engine/target/
+/lib/

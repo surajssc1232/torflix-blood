@@ -1,0 +1,369 @@
+/// Playing something: the way from Enter to the first frame, the player
+/// itself, and tidying up after it.
+namespace torflix
+
+/// How far a playback has got on the way to the first frame.
+@derive(Copy, Eq)
+pub enum Stage {
+    /// The engine is asking peers for the torrent's file list.
+    Metadata
+    /// Waiting on subtitles, for a player that needs them up front.
+    Subtitles
+    /// The player is up and buffering.
+    Starting
+    Playing
+}
+
+pub fn Stage.label(s: Stage) -> str {
+    match s { .Metadata => "finding peers", .Subtitles => "fetching subtitles", .Starting => "buffering", .Playing => "playing" }
+}
+
+/// How far from Enter to the first frame, 0 to 100, `t` seconds into a stage.
+/// Only mpv's buffer can be measured; the steps before creep along inside
+/// their own stretch, so the number never goes backwards.
+pub fn Stage.percent(s: Stage, t: f64, buffer: u64) -> u64 {
+    let p = match s {
+        .Metadata => 5.0 + 55.0 * ease(t, 8.0)
+        .Subtitles => 60.0 + 5.0 * ease(t, 2.0)
+        .Starting => {
+            let filled = std.num.min(buffer, 100).to_f64() / 100.0
+            let crept = ease(t, 4.0)
+            65.0 + 34.0 * (if crept > filled { crept } else { filled })
+        }
+        .Playing => 100.0
+    }
+    p.to_u64()
+}
+
+/// 0 at the start, nearing 1 as `t` passes `tau`.
+priv fn ease(t: f64, tau: f64) -> f64 { if t <= 0.0 { 0.0 } else { t / (t + tau / 2.0) } }
+
+/// What mpv has said. -1 where it hasn't.
+pub struct PlayerState {
+    pub position: f64 = -1.0
+    pub duration: f64 = -1.0
+    pub paused: bool = false
+    pub stalled: bool = false
+    pub buffer: u64 = 0
+}
+
+/// Take one line of mpv's IPC. Says whether anything the screen shows changed.
+pub fn PlayerState.hear(mut p: PlayerState, line: str) -> bool {
+    let v = parse_json(line)
+    if jtext(v, "event") != "property-change" { return false }
+    let none = std.json.Value.Null
+    let num = match v.get_view("data") { .Some(x) => x.as_f64() ?? -1.0, .None => -1.0 }
+    let yes = jbool(v, "data")
+    match jtext(v, "name") {
+        "time-pos" => {
+            let was = p.position
+            p.position = num
+            return (was < 0.0) != (num < 0.0) || (was >= 0.0 && was.to_u64() != num.to_u64())
+        }
+        "duration" => p.duration = if num > 0.0 { num } else { -1.0 }
+        "pause" => p.paused = yes
+        "paused-for-cache" => p.stalled = yes
+        "cache-buffering-state" => p.buffer = if num < 0.0 { 0 } else { std.num.min(num.to_u64(), 100) }
+        _ => return false
+    }
+    true
+}
+
+pub fn clock_of(secs: u64) -> str {
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60)
+    if h > 0 { "$h:${pad2(m)}:${pad2(s)}" } else { "$m:${pad2(s)}" }
+}
+
+pub enum Source {
+    /// A magnet, URL or .torrent, streamed from a temp folder.
+    Torrent { target: str, file: Option<u64>, want: Option<Want> }
+    /// A file of a download that is already here.
+    Added { id: u64, hash: str, file: u64 }
+    /// Every video of a download, in order.
+    Playlist { id: u64 }
+    Url { url: str, headers: Vec<(str, str)> }
+}
+
+/// Which subtitles to look for.
+pub struct SubsFor {
+    pub addons: Vec<Addon>
+    pub title: Title
+    pub season: u64
+    pub episode: u64
+    pub release: str
+    pub lang: str
+}
+
+pub struct Play {
+    pub gen: u64
+    pub label: str
+    pub source: Source
+    pub player: str
+    pub subs: Option<SubsFor> = .None
+}
+
+pub struct PlayArgs {
+    pub url: str
+    pub title: str
+    pub start: u64 = 0
+    pub subtitle: str = ""
+    pub headers: Vec<(str, str)> = []
+    pub socket: str = ""
+    pub tracking: Vec<str> = []
+}
+
+pub fn is_mpv(player: str) -> bool { has(std.text.lower(leaf(first_word(player))), "mpv") }
+
+/// A command line's words. Double quotes keep a path with spaces together.
+pub fn command_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = s.split("\"")
+    for i in 0..parts.len() {
+        if i % 2 == 1 { out.push(parts[i].clone()) } else { for w in std.text.split_whitespace(parts[i]) { out.push(w.clone()) } }
+    }
+    out
+}
+
+pub fn first_word(s: str) -> str {
+    let w = command_words(s)
+    if w.is_empty() { "mpv" } else { w[0].clone() }
+}
+
+/// The whole command line for `player`.
+pub fn player_command(player: str, a: PlayArgs) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in command_words(player) { out.push(w.clone()) }
+    if out.is_empty() { out.push("mpv") }
+    if is_mpv(player) {
+        // The stream is a plain file, so there is nothing for youtube-dl to find.
+        out.push("--no-ytdl")
+        if a.socket.len() > 0 { out.push("--input-ipc-server=${a.socket}") }
+        out.push("--force-media-title=${a.title}")
+        if a.start > 0 { out.push("--start=${a.start}") }
+        if a.subtitle.len() > 0 { out.push("--sub-file=${a.subtitle}") }
+        for t in a.tracking { out.push(t.clone()) }
+        let fields: Vec<str> = []
+        for (name, value) in a.headers {
+            if same(name, "user-agent") { out.push("--user-agent=$value") }
+            else if same(name, "referer") { out.push("--referrer=$value") }
+            else { fields.push("$name: $value") }
+        }
+        if !fields.is_empty() { out.push("--http-header-fields=${join(fields, ",")}") }
+    } else if has(std.text.lower(out[0]), "vlc") {
+        // `--opt=value`: given a detached value VLC takes it for a second thing to play.
+        if a.start > 0 { out.push("--start-time=${a.start}") }
+        if a.subtitle.len() > 0 { out.push("--sub-file=${a.subtitle}") }
+        for (name, value) in a.headers {
+            if same(name, "referer") { out.push("--http-referrer=$value") }
+            else if same(name, "user-agent") { out.push("--http-user-agent=$value") }
+        }
+        out.push("--meta-title=${a.title}")
+        out.push("--no-one-instance")
+        out.push("--play-and-exit")
+    }
+    out.push(a.url.clone())
+    out
+}
+
+/// Look subtitles up and save the best few into `dir`; their paths, best first.
+priv fn save_subtitles(q: SubsFor, dir: str) -> Vec<str> needs { http.Client, Native, std.sys.Fs } {
+    let out: Vec<str> = []
+    if q.lang == "off" { return out }
+    let found = rank_subtitles(fetch_subtitles(q.addons, q.title, q.season, q.episode), q.lang, q.release)
+    for s in found {
+        if out.len() == 4 { break }
+        if !s.url.starts_with("http") { continue }
+        let path = std.path.join(dir, "sub-${stable_hash(s.url)}.srt")
+        try {
+            if put_text(path, fetch_ok(Ask { url: s.url.clone() })?.body) { out.push(path) }
+        } catch { _ => () }
+    }
+    out
+}
+
+/// mpv opens its channel a moment after it starts.
+priv fn connect_mpv(sock: str) -> Option<u64> needs { Native, std.sys.Clock } {
+    for _ in 0..100u64 {
+        let h = Native.ipc_open(std.bytes.of_str(sock).view_of())
+        if h > 0 { return .Some(h) }
+        pause_ms(100)
+    }
+    .None
+}
+
+priv fn say(h: u64, line: str) -> bool needs { Native } { Native.ipc_send(h, std.bytes.of_str("$line\n").view_of()) == 1 }
+
+/// Follow mpv until it quits, which closes the channel.
+priv fn watch_mpv(gen: u64, sock: str, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { Native, std.sys.Clock, terminal.TermWakeSys } {
+    let .Some(h) = connect_mpv(sock) else {
+        // Can't hear from it, so take its word that it started.
+        tell(inbox, waker, move .Staged { gen, stage: .Playing, torrent: .None })
+        return
+    }
+    let id: u64 = 0
+    for name in ["time-pos", "duration", "pause", "paused-for-cache", "cache-buffering-state"] {
+        id += 1
+        let _ = say(h, "{\"command\":[\"observe_property\",$id,\"$name\"]}")
+    }
+    let p = PlayerState {}
+    let up = false
+    let rest = ""
+    let buf: Vec<u8> = []
+    for _ in 0..16384u64 { buf.push(0) }
+    loop {
+        let n = std.num.min(Native.ipc_recv(h, mut buf), buf.len())
+        if n == 0 { break }
+        rest.push(std.text.from_utf8_lossy(buf[0..n]))
+        while find_in(rest, "\n") is .Some(at) {
+            if p.hear(rest[..at].clone()) {
+                // The first position means the first frame is up.
+                if !up && p.position >= 0.0 { up = true; tell(inbox, waker, move .Staged { gen, stage: .Playing, torrent: .None }) }
+                tell(inbox, waker, move .Heard { gen, player: p.clone() })
+            }
+            rest = rest[at + 1..].clone()
+        }
+    }
+    Native.ipc_close(h)
+}
+
+/// Hand subtitles to an mpv that has already started, so looking them up never
+/// holds the picture back. The first is selected, the rest are there to pick.
+priv fn attach_subtitles(q: SubsFor, dir: str, sock: str, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
+    needs { http.Client, Native, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys } {
+    let files = save_subtitles(q, dir)
+    if files.is_empty() { return }
+    let .Some(h) = connect_mpv(sock) else { return }
+    let sent = true
+    for i in 0..files.len() {
+        let how = if i == 0 { "select" } else { "auto" }
+        if !say(h, "{\"command\":[\"sub-add\",${std.json.encode(files[i])},\"$how\"]}") { sent = false }
+    }
+    let n = files.len()
+    if sent { tell(inbox, waker, move .Status("✓ subtitles added: $n track${if n == 1 { "" } else { "s" }}")) }
+    Native.ipc_close(h)
+}
+
+/// Ask rqbit for a stretch of the file before the player does. Many files keep
+/// their index at the end, and no frame can be shown until it has been read.
+priv fn warm(url: str, range: str) needs { http.Client } {
+    try {
+        let req = http.ClientRequest.get(url).with_header("Range", range)?
+        let _ = http.Client.execute(req.with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 60_000, total_ms: 60_000, idle_ms: 60_000 }))?
+    } catch { _ => () }
+}
+
+/// Play one thing from start to end. Returns once the player has closed and
+/// nothing is left behind; closing `stop` ends it early. `busy` drops by one
+/// once the clearing up is done, which is as long as quitting has to wait.
+pub fn play(p: Play, d: Dirs, base: str, adds: std.sync.Channel<u64>, stop: std.sync.Channel<Play>, busy: std.sync.Atomic<u64>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
+    needs { http.Client, Native, std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+    let dir = std.path.join(d.tmp, "$TEMP_PREFIX${std.sys.Clock.wall().ns}")
+    let finished = false
+    let held: Option<u64> = .None
+    try {
+        let a = PlayArgs { url: "", title: p.label.clone() }
+        let key = ""
+        let size: u64 = 0
+        match p.source {
+            .Torrent { target, file, want } => {
+                for _ in 0..80u64 { if engine_up(base) || stop.is_closed() { break } else { pause_ms(250) } }
+                let id: u64 = {
+                    let _ = adds.recv_timeout(std.u64.MAX)
+                    defer { let _ = adds.send(1) }
+                    add_torrent(base, target, dir, file)?
+                }
+                let t = torrent_details(base, id)?
+                // Already here as a download: play that, and leave it be after.
+                let ours = is_temp_folder(d, t.folder)
+                if ours { held = .Some(id) }
+                let pick = file
+                if pick.is_none() { if want is .Some(w) {
+                    pick = episode_file(t.files, w)
+                    if pick.is_none() { fail no_episode(w) }
+                } }
+                let .Some(i) = main_file(t.files, pick) else { fail Fault { msg: "no video file in this torrent" } }
+                if ours && (t.files.any { f => f.included && f.name != t.files[i].name }) {
+                    try { narrow_to(base, id, i)? } catch { Fault { msg } => tell(inbox, waker, move .Status("couldn't limit the stream to one file: $msg")) }
+                }
+                tell(inbox, waker, move .Staged { gen: p.gen, stage: .Starting, torrent: .Some(id) })
+                a.url = stream_url(base, id, i)
+                size = t.files[i].length
+                key = torrent_key(target, i)
+            }
+            .Added { id, hash, file } => {
+                a.url = stream_url(base, id, file)
+                key = torrent_key(build_magnet(hash, ""), file)
+                tell(inbox, waker, move .Staged { gen: p.gen, stage: .Starting, torrent: .Some(id) })
+            }
+            .Playlist { id } => a.url = playlist_url(base, id)
+            .Url { url, headers } => {
+                a.url = url.clone()
+                a.headers = headers.clone()
+                key = url_key(url)
+            }
+        }
+        if a.url.starts_with("-") { fail Fault { msg: "that isn't a link a player can open" } }
+        if stop.is_closed() { fail Fault { msg: "stopped" } }
+        try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+        let mpv = is_mpv(p.player)
+        if key.len() > 0 {
+            if position_of(d, key) is .Some(at) { a.start = at.resume_at() }
+            if mpv { a.tracking = mpv_tracking_args(d, key) }
+        }
+        if mpv { a.socket = if std.os.windows() { "\\\\.\\pipe\\${leaf(dir)}" } else { std.path.join(dir, "mpv.sock") } }
+        else if p.subs is .Some(q) {
+            tell(inbox, waker, move .Staged { gen: p.gen, stage: .Subtitles, torrent: held })
+            let files = save_subtitles(q, dir)
+            if !files.is_empty() { a.subtitle = files[0].clone() }
+        }
+        let line = player_command(p.player, a)
+        let cmd = std.sys.command(line[0])
+        for i in 1..line.len() { std.sys.arg(mut cmd, line[i]) }
+        let began = now_secs()
+        let child = try {
+            std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false })?
+        } catch { _ => fail Fault { msg: "couldn't launch ${line[0]}" } }
+        let note = if a.start > 0 { ", resuming at ${clock_of(a.start)}" } else { "" }
+        tell(inbox, waker, move .Status("▶ ${p.label}$note"))
+        tell(inbox, waker, move .Staged { gen: p.gen, stage: if mpv { .Starting } else { .Playing }, torrent: held })
+        let (dirs_, url, sock) = (dir.clone(), a.url.clone(), a.socket.clone())
+        scope {
+            let head = fork { if size > 0 { warm(url, "bytes=0-1048575") } }
+            let tail = fork { if size > 0 { warm(url, "bytes=${size - std.num.min(size, 4_194_304)}-${size - 1}") } }
+            let ears = fork { if mpv { watch_mpv(p.gen, sock, inbox, waker) } }
+            let subs = fork { if mpv { if p.subs is .Some(q) { attach_subtitles(q, dirs_, sock, inbox, waker) } } }
+            loop {
+                let over = try { child.try_wait()?.is_some() } catch { _ => true }
+                if over { break }
+                if stop.is_closed() { break }
+                pause_ms(150)
+            }
+            std.sys.IoChild.abort(move child)
+            if key.len() > 0 {
+                if position_of(d, key) is .Some(at) { finished = at.completed && at.updated_at >= began }
+            }
+            // Before the joins: a subtitle lookup may still be running.
+            tidy_play(d, base, dir, held)
+            let _ = busy.fetch_sub(1, .AcqRel)
+            held = .None
+            tell(inbox, waker, move .Closed { gen: p.gen, finished })
+            let _ = std.tasks.Task.join(move head)
+            let _ = std.tasks.Task.join(move tail)
+            let _ = std.tasks.Task.join(move ears)
+            let _ = std.tasks.Task.join(move subs)
+        }
+        drop_temp(d, dir)
+        return
+    } catch {
+        Fault { msg } => tell(inbox, waker, move .Status("✗ ${p.label}: $msg"))
+    }
+    tidy_play(d, base, dir, held)
+    let _ = busy.fetch_sub(1, .AcqRel)
+    tell(inbox, waker, move .Closed { gen: p.gen, finished })
+}
+
+/// Forget the stream and delete what it downloaded.
+priv fn tidy_play(d: Dirs, base: str, dir: str, held: Option<u64>) needs { http.Client, std.sys.Fs } {
+    if held is .Some(id) { try { engine_post(base, "/torrents/$id/forget")? } catch { _ => () } }
+    drop_temp(d, dir)
+}

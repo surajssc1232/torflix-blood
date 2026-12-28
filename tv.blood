@@ -1,0 +1,80 @@
+/// Live TV from M3U playlists.
+///
+/// Playlist parsing is adapted from MovieBox-Tui (MIT).
+namespace torflix
+
+pub struct TvChannel {
+    pub name: str = ""
+    pub group: str = ""
+    pub url: str = ""
+}
+
+pub fn parse_m3u(content: str) -> Vec<TvChannel> {
+    let out: Vec<TvChannel> = []
+    let name: str = ""
+    let group: str = ""
+    for raw in std.text.lines(content) {
+        let line = raw.trim()
+        if line.len() == 0 { continue }
+        if line.starts_with("#EXTINF:") {
+            group = m3u_attr(line, "group-title")
+            if title_comma(line) is .Some(at) { name = line[at + 1..].trim() }
+        } else if !line.starts_with("#") {
+            out.push(TvChannel { name: if name.len() == 0 { line.clone() } else { name.clone() }, group: group.clone(), url: line.clone() })
+            name = ""
+            group = ""
+        }
+    }
+    out
+}
+
+/// Value of `name="…"` (or single-quoted) in an `#EXTINF` line.
+pub fn m3u_attr(line: str, name: str) -> str {
+    let n = name.len()
+    let i: u64 = 0
+    while i + n + 2 <= line.len() {
+        let free = i == 0 || !(is_alnum(line.byte(i - 1)) || line.byte(i - 1) == '-')
+        if free && line.byte(i) == name.byte(0) && line.is_char_boundary(i + n) && line[i..i + n] == name && line.byte(i + n) == '=' {
+            let quote = line.byte(i + n + 1)
+            if quote == '"' || quote == '\'' {
+                let from = i + n + 2
+                let to = from
+                while to < line.len() && line.byte(to) != quote { to += 1 }
+                if to < line.len() { return line[from..to].clone() }
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+/// The comma separating attributes from the title, skipping quoted ones.
+priv fn title_comma(line: str) -> Option<u64> {
+    let quote: u8 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == ',' {
+            return .Some(i)
+        }
+    }
+    find_in(line, ",")
+}
+
+/// Does a channel's name or group contain `query`, whatever the case?
+pub fn TvChannel.matches(c: TvChannel, query: str) -> bool {
+    let q = std.text.lower(query.trim())
+    q.len() == 0 || has(std.text.lower(c.name), q) || has(std.text.lower(c.group), q)
+}
+
+/// Indices of the channels matching `query`.
+pub fn filter_channels(list: Vec<TvChannel>, query: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..list.len() {
+        if list[i].matches(query) { out.push(i) }
+    }
+    out
+}

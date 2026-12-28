@@ -1,0 +1,628 @@
+/// Stremio addon protocol: catalog and details (Cinemeta), torrent and HTTP
+/// streams, subtitles (OpenSubtitles v3). Adapted from MovieBox-Tui (MIT).
+///
+/// Addons disagree on whether numbers are strings and lists are arrays, so
+/// everything is read leniently from the JSON tree. This file only parses and
+/// ranks; `net.blood` does the fetching.
+namespace torflix
+
+pub const CINEMETA: str = "https://v3-cinemeta.strem.io/manifest.json"
+pub const OPENSUBTITLES: str = "https://opensubtitles-v3.strem.io/manifest.json"
+
+// Reading JSON leniently
+
+/// A string or number under `key`, as trimmed text; "" when it's neither.
+pub fn jtext(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    jplain(x)
+}
+
+pub fn jplain(x: std.json.Value) -> str {
+    match x {
+        .Str(s) => s.trim()
+        .Number(n) => n.text.clone()
+        _ => ""
+    }
+}
+
+/// A whole number under `key`, written as a number or a string.
+pub fn jnum(v: std.json.Value, key: str) -> Option<u64> {
+    let t = jtext(v, key)
+    if to_u64(t) is .Some(n) { return .Some(n) }
+    match to_f64(t) {
+        .Some(f) => if f >= 0.0 && f < 1.0e18 { .Some(f.to_u64()) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn jbool(v: std.json.Value, key: str) -> bool {
+    let .Some(x) = v.get_view(key) else { return false }
+    x.as_bool() ?? false
+}
+
+/// A list of names: an array of strings or of `{name}`, or one comma-separated string.
+pub fn jnames(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(x) = v.get_view(key) else { return out }
+    if x.is_array() {
+        for i in 0..x.len() {
+            let .Some(item) = x.at_view(i) else { break }
+            let t = if item.is_object() { jtext(item, "name") } else { jplain(item) }
+            if t.len() > 0 { out.push(unescape_html(t)) }
+        }
+        return out
+    }
+    for part in jplain(x).split(",") {
+        if part.trim().len() > 0 { out.push(part.trim()) }
+    }
+    out
+}
+
+pub fn parse_json(text: str) -> std.json.Value { try { std.json.Value.parse(text)? } catch { _ => std.json.Value.Null } }
+
+// Addons
+
+@derive(std.Json)
+pub struct Addon {
+    pub manifest_url: str
+    pub name: str
+    pub enabled: bool = true
+    pub catalog: bool = false
+    pub meta: bool = false
+    pub stream: bool = false
+    pub subtitles: bool = false
+}
+
+pub fn Addon.cinemeta() -> Addon { Addon { manifest_url: CINEMETA, name: "Cinemeta", catalog: true, meta: true } }
+
+pub fn Addon.opensubtitles() -> Addon { Addon { manifest_url: OPENSUBTITLES, name: "OpenSubtitles v3", subtitles: true } }
+
+/// Cinemeta backs search, browse and details, so it can't be removed or disabled.
+pub fn Addon.is_core(a: Addon) -> bool { a.manifest_url == CINEMETA }
+
+pub fn Addon.base(a: Addon) -> str { base_url(a.manifest_url) }
+
+/// e.g. "catalog · meta · streams".
+pub fn Addon.capabilities(a: Addon) -> str {
+    let out: Vec<str> = []
+    if a.catalog { out.push("catalog") }
+    if a.meta { out.push("meta") }
+    if a.stream { out.push("streams") }
+    if a.subtitles { out.push("subtitles") }
+    join(out, " · ")
+}
+
+pub fn Addon.from_manifest(url: str, m: std.json.Value) -> Addon fails { Fault } {
+    let name = jtext(m, "name")
+    if name.len() == 0 { fail Fault { msg: "that URL isn't a Stremio addon manifest" } }
+    let provides = join(jnames(m, "resources"), ",")
+    let caps = ",${std.text.lower(provides)},"
+    let lists = match m.get_view("catalogs") { .Some(c) => c.len() > 0, .None => false }
+    Addon {
+        manifest_url: url.clone()
+        name: name
+        catalog: lists || has(caps, ",catalog,")
+        meta: has(caps, ",meta,")
+        stream: has(caps, ",stream,")
+        subtitles: has(caps, ",subtitles,")
+    }
+}
+
+/// Accepts `stremio://…`, a bare host, or a base URL, and returns the manifest URL.
+pub fn normalize_manifest_url(raw: str) -> str {
+    let url = raw.trim()
+    if after_prefix(url, "stremio://") is .Some(rest) {
+        url = "https://$rest"
+    } else if !url.starts_with("http://") && !url.starts_with("https://") {
+        url = "https://$url"
+    }
+    if url.ends_with("/manifest.json") || has(url, "/manifest.json?") { return url }
+    if url.ends_with("/") { "${url}manifest.json" } else { "$url/manifest.json" }
+}
+
+pub fn base_url(manifest_url: str) -> str {
+    let url = normalize_manifest_url(manifest_url)
+    match rfind_in(url, "/manifest.json") { .Some(at) => url[..at].clone(), .None => url }
+}
+
+pub fn ensure_core(mut list: Vec<Addon>) {
+    if list.find_index({ a => a.is_core() }) is .Some(i) {
+        list[i].enabled = true
+        return
+    }
+    try { list.insert(0, Addon.cinemeta())? } catch { _ => () }
+}
+
+/// Installed addons; the first run gets Cinemeta and OpenSubtitles.
+pub fn load_addons(d: Dirs) -> Vec<Addon> needs { std.sys.Fs, std.sys.Clock } {
+    let list = load_json<Vec<Addon>>(std.path.join(d.config, "addons.json")) ?? [Addon.cinemeta(), Addon.opensubtitles()]
+    ensure_core(mut list)
+    list
+}
+
+pub fn save_addons(d: Dirs, list: Vec<Addon>) needs { std.sys.Fs } {
+    let _ = save_json(std.path.join(d.config, "addons.json"), list)
+}
+
+// Titles
+
+pub fn is_series_kind(kind: str) -> bool { same(kind, "series") || same(kind, "tv") || same(kind, "anime") }
+
+@derive(std.Json)
+pub struct Title {
+    pub id: str
+    pub kind: str = "movie"
+    pub name: str = ""
+    /// "2010", or "2008-2013".
+    pub years: str = ""
+    pub imdb: str = ""
+    pub genres: Vec<str> = []
+    pub about: str = ""
+}
+
+pub fn Title.is_series(t: Title) -> bool { is_series_kind(t.kind) }
+
+pub fn Title.year(t: Title) -> str { extract_year(t.years) }
+
+/// "Inception (2010)".
+pub fn Title.label(t: Title) -> str { if t.year().len() == 0 { t.name.clone() } else { "${t.name} (${t.year()})" } }
+
+priv fn title_from(v: std.json.Value) -> Title {
+    let genres = jnames(v, "genres")
+    if genres.is_empty() { genres = jnames(v, "genre") }
+    let years = jtext(v, "releaseInfo")
+    if years.len() == 0 { years = jtext(v, "year") }
+    let kind = jtext(v, "type")
+    Title {
+        id: jtext(v, "id")
+        kind: if kind.len() == 0 { "movie" } else { kind }
+        name: unescape_html(jtext(v, "name"))
+        years: std.text.replace(years, "–", "-")
+        imdb: jtext(v, "imdbRating")
+        genres: genres
+        about: unescape_html(jtext(v, "description"))
+    }
+}
+
+/// The titles in a catalog reply. One malformed entry doesn't sink the page.
+pub fn titles_from(v: std.json.Value) -> Vec<Title> {
+    let out: Vec<Title> = []
+    for key in ["metas", "items", "results"] {
+        let .Some(list) = v.get_view(key) else { continue }
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { break }
+            let t = title_from(x)
+            if t.id.len() > 0 && t.name.len() > 0 { out.push(t) }
+        }
+        return out
+    }
+    out
+}
+
+/// Alternate movies and series so the top hits of both stay near the top.
+pub fn interleave(a: Vec<Title>, b: Vec<Title>) -> Vec<Title> {
+    let out: Vec<Title> = []
+    let n = if a.len() > b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if i < a.len() { out.push(a[i].clone()) }
+        if i < b.len() { out.push(b[i].clone()) }
+    }
+    out
+}
+
+/// Lower case, letters and digits only, single-spaced. Non-ASCII letters stay.
+pub fn plain_title(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_alnum(b) || b >= 128 || b == ' ' { out.push(b) }
+    }
+    std.text.lower(squeeze(std.text.from_utf8_lossy(out.view_of())))
+}
+
+priv fn title_score(t: Title, q: str) -> u64 {
+    let n = plain_title(t.name)
+    if n == q { 0 } else if n.starts_with(q) { 1 } else if has(n, q) { 2 } else { 3 }
+}
+
+/// Best title matches first (exact, starts with, contains), keeping the
+/// catalog's own order within each group.
+pub fn rank_by_title(query: str, mut items: Vec<Title>) {
+    let q = plain_title(query)
+    if q.len() == 0 { return }
+    items.sort_by { a, b => std.Ord.cmp(title_score(a, q), title_score(b, q)) }
+}
+
+pub fn dedup_titles(mut items: Vec<Title>) {
+    let seen: Set<str> = Set.new()
+    items.retain { t => seen.insert(t.id.clone()) }
+}
+
+pub struct Episode {
+    pub season: u64
+    pub number: u64
+    pub title: str = ""
+    /// "2025-03-01T00:00:00.000Z", or "" when it isn't given.
+    pub released: str = ""
+}
+
+pub struct Season {
+    pub number: u64
+    pub episodes: Vec<Episode>
+}
+
+/// "S01E02".
+pub fn Episode.tag(e: Episode) -> str { "S${pad2(e.season)}E${pad2(e.number)}" }
+
+/// "Show S01E02 · Title", or without the title when there isn't one.
+pub fn Episode.label(e: Episode, show: str) -> str {
+    if e.title.len() == 0 { "$show ${e.tag()}" } else { "$show ${e.tag()} · ${e.title}" }
+}
+
+pub struct Details {
+    pub title: Title
+    pub runtime: str = ""
+    pub cast: Vec<str> = []
+    pub director: Vec<str> = []
+    pub seasons: Vec<Season> = []
+}
+
+priv fn air_order(e: Episode) -> u64 { (if e.season == 0 { 1_000_000 } else { e.season }) * 100_000 + e.number }
+
+/// Seasons in order, with specials (season 0) last so season 1 is picked first.
+pub fn seasons_from(videos: std.json.Value) -> Vec<Season> {
+    let all: Vec<Episode> = []
+    for i in 0..videos.len() {
+        let .Some(v) = videos.at_view(i) else { break }
+        let number = jnum(v, "episode") ?? (jnum(v, "number") ?? 0)
+        if number == 0 { continue }
+        let name = jtext(v, "name")
+        if name.len() == 0 { name = jtext(v, "title") }
+        let season = jnum(v, "season") ?? 1
+        if all.any({ e => e.season == season && e.number == number }) { continue }
+        all.push(Episode { season, number, title: name, released: jtext(v, "released") })
+    }
+    all.sort_by { a, b => std.Ord.cmp(air_order(a), air_order(b)) }
+    let out: Vec<Season> = []
+    for e in all {
+        if out.is_empty() || out[out.len() - 1].number != e.season { out.push(Season { number: e.season, episodes: [] }) }
+        let last = out.len() - 1
+        out[last].episodes.push(e.clone())
+    }
+    out
+}
+
+pub fn details_from(reply: std.json.Value) -> Details fails { Fault } {
+    let .Some(v) = reply.get_view("meta") else { fail Fault { msg: "no details for this title" } }
+    let t = title_from(v)
+    if t.name.len() == 0 { fail Fault { msg: "no details for this title" } }
+    let seasons = match v.get_view("videos") { .Some(x) => seasons_from(x), .None => [] }
+    Details { title: t, runtime: jtext(v, "runtime"), cast: jnames(v, "cast"), director: jnames(v, "director"), seasons }
+}
+
+/// The episode after `(season, episode)`: the next in the season, or the first
+/// of the season after. Specials are never rolled into, and an episode not out
+/// by `today` ("YYYY-MM-DD") ends the run.
+pub fn next_episode(seasons: Vec<Season>, season: u64, episode: u64, today: str) -> Option<Episode> {
+    if season == 0 { return .None }
+    for s in seasons {
+        if s.number < season { continue }
+        for e in s.episodes {
+            if e.season == season && e.number <= episode { continue }
+            if e.released.len() >= 10 && std.Ord.cmp(e.released[..10], today) == Ordering.Greater { return .None }
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+/// The id stream and subtitle addons expect: `tt123`, or `tt123:1:2` for episodes.
+pub fn video_id(kind: str, id: str, season: u64, episode: u64) -> str {
+    if is_series_kind(kind) && episode > 0 { "$id:$season:$episode" } else { id.clone() }
+}
+
+// Browse lists
+
+pub struct BrowseList {
+    pub label: str
+    pub kind: str
+    pub id: str
+}
+
+pub const BROWSE: [(str, str, str); 4] = [
+    ("Popular movies", "movie", "top"),
+    ("Popular series", "series", "top"),
+    ("Top rated movies", "movie", "imdbRating"),
+    ("Top rated series", "series", "imdbRating"),
+]
+
+// Streams
+
+pub struct Stream {
+    pub addon: str = ""
+    /// Set for a torrent; `url` is set otherwise.
+    pub info_hash: str = ""
+    pub file_idx: Option<u64> = .None
+    /// The episode to look for among a batch's files, when `file_idx` isn't known.
+    pub want: Option<Want> = .None
+    pub trackers: Vec<str> = []
+    pub url: str = ""
+    pub headers: Vec<(str, str)> = []
+    /// Release name, e.g. "Breaking.Bad.S01E01.1080p.BluRay.x264".
+    pub release: str = ""
+    pub quality: str = ""
+    pub codec: str = ""
+    pub languages: str = ""
+    pub size: u64 = 0
+    /// Worked out rather than reported: a season pack's, from one episode's.
+    pub size_estimated: bool = false
+    pub seeders: Option<u64> = .None
+    /// Where the addon found it, when it says.
+    pub origin: str = ""
+}
+
+pub fn Stream.is_torrent(s: Stream) -> bool { s.info_hash.len() > 0 }
+
+const TRACKERS: [str; 4] = [
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://tracker.openbittorrent.com:80",
+    "udp://p4p.arenabg.com:1337",
+]
+
+pub fn build_magnet(hash: str, name: str) -> str {
+    let m = "magnet:?xt=urn:btih:$hash&dn=${urlencode(name)}"
+    for t in TRACKERS {
+        m.push("&tr=")
+        m.push(t)
+    }
+    m
+}
+
+/// A magnet for rqbit, or the URL to hand the player.
+pub fn Stream.target(s: Stream) -> str {
+    if !s.is_torrent() { return s.url.clone() }
+    if s.trackers.is_empty() { return build_magnet(s.info_hash, s.release) }
+    let m = "magnet:?xt=urn:btih:${s.info_hash}&dn=${urlencode(s.release)}"
+    for t in s.trackers {
+        m.push("&tr=")
+        m.push(t)
+    }
+    m
+}
+
+priv fn is_info_hash(h: str) -> bool {
+    if h.len() != 40 && h.len() != 32 { return false }
+    for i in 0..h.len() {
+        let b = h.byte(i)
+        if !is_alnum(b) { return false }
+        if h.len() == 40 && !(is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    true
+}
+
+priv fn number_after(text: str, marker: str) -> Option<u64> {
+    let .Some(at) = find_in(text, marker) else { return .None }
+    let rest = std.text.split_whitespace(text[at + marker.len()..])
+    if rest.is_empty() { return .None }
+    to_u64(rest[0])
+}
+
+/// Torrentio marks the indexer with a gear emoji: "⚙️ ThePirateBay".
+priv fn origin_after(text: str) -> str {
+    let .Some(at) = find_in(text, "⚙") else { return "" }
+    let rest = text[at + "⚙".len()..].clone()
+    let from = if rest.starts_with("\u{FE0F}") { rest["\u{FE0F}".len()..].clone() } else { rest }
+    from.split("\n")[0].trim()
+}
+
+priv fn add_headers(mut out: Vec<(str, str)>, v: std.json.Value) {
+    match v {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let value = jtext(v, k)
+                if value.len() > 0 && !(out.any { h => same(h.0, k) }) { out.push((k, value)) }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// One stream from an addon's reply. `.None` when it's no use, or belongs to a
+/// neighbouring episode, which addons sometimes send along.
+pub fn stream_from(addon: str, v: std.json.Value, season: u64, episode: u64) -> Option<Stream> {
+    let name = jtext(v, "name")
+    let title = jtext(v, "title")
+    let text = "$name\n$title\n${jtext(v, "description")}"
+    if season > 0 && episode > 0 {
+        if parse_season_episode(text) is .Some(found) {
+            if found.0 != season || found.1 != episode { return .None }
+        }
+    }
+    let hash = jtext(v, "infoHash")
+    let url = jtext(v, "url")
+    let s = Stream { addon: addon.clone() }
+    if is_info_hash(hash) {
+        s.info_hash = std.text.lower(hash)
+        s.file_idx = jnum(v, "fileIdx")
+        for src in jnames(v, "sources") {
+            if after_prefix(src, "tracker:") is .Some(t) { s.trackers.push(t) }
+        }
+    } else if url.starts_with("http://") || url.starts_with("https://") {
+        s.url = url
+    } else {
+        return .None
+    }
+    let filename: str = ""
+    if v.get_view("behaviorHints") is .Some(hints) {
+        s.size = jnum(hints, "videoSize") ?? 0
+        filename = jtext(hints, "filename")
+        if hints.get_view("headers") is .Some(h) { add_headers(mut s.headers, h) }
+        if hints.get_view("proxyHeaders") is .Some(p) {
+            if p.get_view("request") is .Some(h) { add_headers(mut s.headers, h) }
+        }
+    }
+    s.release = title.split("\n")[0].trim()
+    if s.release.len() == 0 { s.release = filename }
+    if s.release.len() == 0 { s.release = name.split("\n")[0].trim() }
+    if s.release.len() == 0 { s.release = "$addon stream" }
+    s.quality = parse_quality(text)
+    s.codec = parse_codec(text)
+    s.languages = parse_audio_tracks(text)
+    if s.size == 0 { s.size = parse_size(text) ?? 0 }
+    s.seeders = number_after(text, "👤")
+    s.origin = origin_after(text)
+    .Some(s)
+}
+
+pub fn streams_from(addon: str, reply: std.json.Value, season: u64, episode: u64) -> Vec<Stream> {
+    let out: Vec<Stream> = []
+    let .Some(list) = reply.get_view("streams") else { return out }
+    for i in 0..list.len() {
+        let .Some(v) = list.at_view(i) else { break }
+        if stream_from(addon, v, season, episode) is .Some(s) { out.push(s.clone()) }
+    }
+    out
+}
+
+/// Resolutions by how well they stream over a home connection: 4K needs
+/// several times the bitrate of 1080p, so it buffers slowly or stalls.
+priv fn stream_score(quality: str) -> u64 {
+    match quality { "1080p" => 40, "720p" => 30, "2160p" => 20, "480p" => 10, _ => 0 }
+}
+
+/// Above this a single file is impractical to stream.
+const OVERSIZED: u64 = 21474836480
+
+/// Compared in order, bigger first: seeders, sensibly sized, resolution, size.
+/// A stream that doesn't say how many seed it goes after those that do.
+priv fn stream_rank(s: Stream) -> (u64, u64, u64, u64) {
+    let sensible: u64 = if s.size > OVERSIZED { 0 } else { 1 }
+    (s.seeders ?? 0, sensible, stream_score(s.quality), s.size)
+}
+
+priv fn cmp_rank(a: (u64, u64, u64, u64), b: (u64, u64, u64, u64)) -> Ordering {
+    if a.0 != b.0 { return std.Ord.cmp(b.0, a.0) }
+    if a.1 != b.1 { return std.Ord.cmp(b.1, a.1) }
+    if a.2 != b.2 { return std.Ord.cmp(b.2, a.2) }
+    std.Ord.cmp(b.3, a.3)
+}
+
+/// Most seeded first. The same torrent often
+/// comes from an addon and a torrent site both: the first stays, but takes
+/// what only the other knows.
+pub fn rank_streams(mut streams: Vec<Stream>) {
+    let kept: Vec<Stream> = []
+    for s in streams {
+        let twin = kept.find_index { k => k.info_hash == s.info_hash && k.url == s.url && (k.file_idx ?? 99999) == (s.file_idx ?? 99999) }
+        match twin {
+            .None => kept.push(s.clone())
+            .Some(i) => {
+                if s.size > 0 && (kept[i].size == 0 || (kept[i].size_estimated && !s.size_estimated)) {
+                    kept[i].size = s.size
+                    kept[i].size_estimated = s.size_estimated
+                }
+                if kept[i].seeders.is_none() { kept[i].seeders = s.seeders }
+            }
+        }
+    }
+    kept.sort_by { a, b => cmp_rank(stream_rank(a), stream_rank(b)) }
+    streams = kept
+}
+
+/// Which of the next episode's streams to play: the same torrent as before (a
+/// season pack, already known to work), else the same quality, else the best.
+pub fn pick_next_stream(streams: Vec<Stream>, prev_hash: str, prev_quality: str) -> Option<Stream> {
+    for s in streams {
+        if prev_hash.len() > 0 && same(s.info_hash, prev_hash) && (s.file_idx.is_some() || s.want.is_some()) { return .Some(s.clone()) }
+    }
+    for s in streams {
+        if prev_quality.len() > 0 && s.quality == prev_quality { return .Some(s.clone()) }
+    }
+    if streams.is_empty() { .None } else { .Some(streams[0].clone()) }
+}
+
+/// Keep the packs holding all of `season`. They download whole, so they lose
+/// their file index, and an addon's size, which is one episode's, is
+/// multiplied out over the episodes the pack holds.
+pub fn season_packs(streams: Vec<Stream>, season: u64, seasons: Vec<Season>) -> Vec<Stream> {
+    let out: Vec<Stream> = []
+    for s in streams {
+        if !s.is_torrent() || !is_season_pack(s.release, season) { continue }
+        let p = s.clone()
+        p.file_idx = .None
+        let held = pack_seasons(s.release) ?? []
+        let count: u64 = 0
+        for x in seasons {
+            let inside = if held.is_empty() { x.number > 0 } else { held.any { r => x.number >= r.0 && x.number <= r.1 } }
+            if inside { count += x.episodes.len() }
+        }
+        if p.size > 0 && count > 0 {
+            p.size = p.size * count
+            p.size_estimated = true
+        }
+        out.push(p)
+    }
+    out
+}
+
+// Subtitles
+
+pub struct Subtitle {
+    pub id: str
+    pub url: str
+    pub lang: str
+    pub group: str = ""
+    pub release: str = ""
+    pub format: str = ""
+    pub fps_milli: u64 = 0
+}
+
+pub fn subtitles_from(reply: std.json.Value) -> Vec<Subtitle> {
+    let out: Vec<Subtitle> = []
+    let .Some(list) = reply.get_view("subtitles") else { return out }
+    for i in 0..list.len() {
+        let .Some(v) = list.at_view(i) else { break }
+        let url = jtext(v, "url")
+        if !url.starts_with("http") { continue }
+        out.push(Subtitle {
+            id: jtext(v, "id")
+            url: url
+            lang: jtext(v, "lang")
+            group: jtext(v, "releaseGroup")
+            release: jtext(v, "movieReleaseName")
+            format: jtext(v, "releaseFormat")
+            fps_milli: jnum(v, "fpsMilli") ?? 0
+        })
+    }
+    out
+}
+
+priv fn subtitle_score(s: Subtitle, release: str, video: str) -> i64 {
+    let family = release_family(s.format)
+    if family.len() == 0 { family = release_family(s.release) }
+    let score: i64 = 0
+    if family == "prerelease" && video != "prerelease" { score -= 10 }
+    if s.group.len() >= 2 && release.len() > 0 && has(release, std.text.lower(s.group)) { score += 4 }
+    if video.len() > 0 && family == video { score += 2 }
+    if video == "bluray" || video == "web" {
+        if s.fps_milli == 23976 || s.fps_milli == 23980 || s.fps_milli == 24000 { score += 1 } else if s.fps_milli > 0 { score -= 1 }
+    }
+    score
+}
+
+/// Subtitles in `lang`, most likely to be in sync first: same release group,
+/// then the same source family, then the 23.976 fps that BluRay and WEB use.
+/// Those timed to cam copies go last. `off` returns nothing.
+pub fn rank_subtitles(subs: Vec<Subtitle>, lang: str, release: str) -> Vec<Subtitle> {
+    if lang.len() == 0 || same(lang, "off") { return [] }
+    let low = std.text.lower(release)
+    let video = release_family(low)
+    let out: Vec<Subtitle> = []
+    for s in subs {
+        if same(s.lang, lang) { out.push(s.clone()) }
+    }
+    out.sort_by { a, b => std.Ord.cmp(subtitle_score(b, low, video), subtitle_score(a, low, video)) }
+    out
+}

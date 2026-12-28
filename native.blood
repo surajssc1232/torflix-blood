@@ -1,0 +1,60 @@
+/// What is linked in from `engine/`: the torrent engine, HTTPS, mpv's control
+/// channel, locks, and leaving a copy of torflix behind. See `engine/src/lib.rs`.
+namespace torflix
+
+pub shareable extern service Native {
+    fn engine_start(cfg: [u8], mut err: [u8]) -> i32 = "tf_engine_start"
+    fn engine_running() -> i32 = "tf_engine_running"
+    fn engine_stop() = "tf_engine_stop"
+    fn fetch(ask: [u8]) -> u64 = "tf_fetch"
+    fn reply_len(h: u64) -> u64 = "tf_reply_len"
+    fn reply_take(h: u64, mut out: [u8]) -> u64 = "tf_reply_take"
+    fn ipc_open(path: [u8]) -> u64 = "tf_ipc_open"
+    fn ipc_send(h: u64, data: [u8]) -> i32 = "tf_ipc_send"
+    fn ipc_recv(h: u64, mut out: [u8]) -> u64 = "tf_ipc_recv"
+    fn ipc_close(h: u64) = "tf_ipc_close"
+    fn lock(path: [u8]) -> i32 = "tf_lock"
+    fn locked(path: [u8]) -> i32 = "tf_locked"
+    fn unlock(path: [u8]) = "tf_unlock"
+    fn spawn_daemon() -> i32 = "tf_spawn_daemon"
+}
+
+priv fn raw(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// Hold a lock file until this process ends. False when another has it.
+pub fn lock_path(path: str) -> bool needs { Native } { Native.lock(raw(path).view_of()) == 1 }
+
+pub fn is_locked(path: str) -> bool needs { Native } { Native.locked(raw(path).view_of()) == 1 }
+
+pub fn unlock_path(path: str) needs { Native } { Native.unlock(raw(path).view_of()) }
+
+/// A page, whatever its status. An empty `url` means it never arrived, and
+/// `body` says why.
+pub fn native_fetch(url: str, agent: str, json: str, timeout_ms: u64) -> (u64, str, Vec<u8>) needs { Native } {
+    let ask = "{\"url\":${std.json.encode(url)},\"agent\":${std.json.encode(agent)},\"json\":${std.json.encode(json)},\"timeout_ms\":$timeout_ms}"
+    let h = Native.fetch(raw(ask).view_of())
+    let n = Native.reply_len(h)
+    let buf: Vec<u8> = []
+    for _ in 0..n { buf.push(0) }
+    let got = std.num.min(Native.reply_take(h, mut buf), n)
+    // "status\nurl\nbody"
+    let first = next_line(buf, 0, got)
+    let second = next_line(buf, std.num.min(first + 1, got), got)
+    let status = to_u64(std.text.from_utf8_lossy(buf[0..first])) ?? 0
+    let at = std.text.from_utf8_lossy(buf[std.num.min(first + 1, got)..second])
+    (status, at, buf[std.num.min(second + 1, got)..got].to_vec())
+}
+
+priv fn next_line(b: Vec<u8>, from: u64, to: u64) -> u64 {
+    let i = from
+    while i < to && b[i] != 10 { i += 1 }
+    i
+}
+
+/// Start the engine in this process. Says why when it won't.
+pub fn native_engine(cfg: str) needs { Native } fails { Fault } {
+    let err: Vec<u8> = []
+    for _ in 0..400u64 { err.push(0) }
+    let n = Native.engine_start(raw(cfg).view_of(), mut err)
+    if n > 0 { fail Fault { msg: std.text.from_utf8_lossy(err[0..n.to_u64()]).trim() } }
+}

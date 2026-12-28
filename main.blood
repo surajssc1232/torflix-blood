@@ -1,0 +1,211 @@
+/// torflix: browse films and series, stream them from torrents as they
+/// download, or keep them.
+namespace torflix
+
+const USAGE: str = """
+usage: torflix-blood [-d folder] [magnet | URL | .torrent]
+       torflix-blood --stop      stop downloads left running in the background
+       torflix-blood --version
+"""
+
+/// Hand what the screen asked for to the background.
+priv fn flush(mut a: App, jobs: std.sync.Channel<Job>, sides: std.sync.Channel<Side>, plays: std.sync.Channel<Play>) {
+    a.want_poster()
+    for j in a.jobs { let _ = jobs.send(j.clone()) }
+    for s in a.sides { let _ = sides.send(s.clone()) }
+    for p in a.plays { let _ = plays.send(p.clone()) }
+    a.jobs = []
+    a.sides = []
+    a.plays = []
+}
+
+priv fn on_event(mut a: App, ev: terminal.Event, rx: [u8]) needs { std.sys.Fs, std.sys.Clock } {
+    match ev {
+        .Key { code, mods, kind, .. } => if kind != terminal.KEY_RELEASE { a.key(code, mods) }
+        .Paste { span } => a.paste(std.text.from_utf8_lossy(rx[span.off.to_u64()..(span.off + span.len).to_u64()]))
+        .Resize { cols, rows, width, height, .. } => {
+            a.size = (cols.to_u64(), rows.to_u64())
+            if width > 0 && height > 0 && cols > 0 && rows > 0 { a.cell = ((width / cols).to_u64(), (height / rows).to_u64()) }
+            a.repainted()
+        }
+        .Focus { .. } => ()
+        // Colours and answers: the whole screen may be drawn again.
+        _ => { a.heard(std.text.from_utf8_lossy(rx)); a.repainted(); return }
+    }
+    a.want_scores()
+}
+
+
+pub fn main() -> u8 {
+    provide {
+        Native, std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+        http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true })
+    } {
+        std.sys.Process.ignore_sigpipe()
+        let args = std.os.args()
+        let own = Setup.from_env()
+        let d = own.dirs.clone()
+        let env_downloads = env_text("TORFLIX_BLOOD_DOWNLOAD_DIR")
+        let targets: Vec<str> = []
+        let i: u64 = 0
+        while i < args.len() {
+            match args[i] {
+                "--version" => { out_line("torflix-blood $VERSION"); return 0 }
+                "--help" | "-h" => { out_line(USAGE); return 0 }
+                "--stop" => {
+                    out_line(if stop_daemon(d) { "torflix: background downloads stopped, they resume next time you open torflix" } else { "torflix: no background downloads are running" })
+                    return 0
+                }
+                "--daemon" => {
+                    // The torflix that left this behind had these blocked, and that carries over.
+                    let signals = open_signals()
+                    run_daemon(own, App { config: Config.load(d), env_downloads, dirs: d.clone() }.downloads_dir(), signals)
+                    if move signals is .Some(w) { try { std.sys.Signals.close(move w)? } catch { _ => () } }
+                    return 0
+                }
+                "-d" => {
+                    i += 1
+                    if i >= args.len() { std.sys.Stdio.eprintln("torflix: -d needs a folder"); return 2 }
+                    env_downloads = args[i].clone()
+                }
+                x => if x.starts_with("-") { std.sys.Stdio.eprintln("torflix: unknown option $x\n$USAGE"); return 2 } else { targets.push(x.clone()) }
+            }
+            i += 1
+        }
+        let a = App {
+            config: Config.load(d), env_downloads, addons: load_addons(d), favorites: load_favorites(d), history: load_history(d)
+            env_player: env_text("TORFLIX_PLAYER")
+            sites: search_sites(own)
+            detected: find_player()
+            dirs: d.clone()
+        }
+        if !a.config.help_seen { a.help = true; a.config.help_seen = true; a.config.save(d) }
+        let _ = reconcile_positions(d)
+        a.load_home(0, false)
+        for t in targets { a.play_target(t, target_label(t), .None) }
+        let downloads = a.downloads_dir()
+        // Two can be open at once, but the first has the engine.
+        let shared = !lock_path(app_lock(d))
+
+        // Held from here on, before there are threads for a signal to land on.
+        let signals = open_signals()
+        let config = tui.RunConfig { title: "torflix", mouse: false }
+        let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        // kitty and Ghostty say what they are; the rest are asked.
+        if env_text("TMUX").len() == 0 && (has(env_text("TERM"), "kitty") || has(env_text("TERM"), "ghostty")) { a.gfx = .Kitty }
+        // Leave the terminal its own background, see-through ones too.
+        rt.set_ground_follow(true)
+        // A poster scrolled along with the text around it would end up elsewhere.
+        rt.enc.hard_scroll = false
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<Msg>(0)
+        defer std.sync.Channel.release(inbox)
+        let jobs = std.sync.Channel.new<Job>(0)
+        defer std.sync.Channel.release(jobs)
+        let sides = std.sync.Channel.new<Side>(0)
+        defer std.sync.Channel.release(sides)
+        let plays = std.sync.Channel.new<Play>(0)
+        defer std.sync.Channel.release(plays)
+        let nudges = std.sync.Channel.new<u64>(0)
+        defer std.sync.Channel.release(nudges)
+        // One token: rqbit loses one of two torrents added at the same moment.
+        let adds = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(adds)
+        let _ = adds.send(1)
+        let busy = std.sync.Atomic.new<u64>(0)
+        let waker = wake.waker()
+        flush(mut a, jobs, sides, plays)
+        let status: i32 = 0
+        scope {
+            let engine = fork { watch_engine(own, downloads, shared, jobs, inbox, waker) }
+            let workers = fork { std.tasks.for_n_bounded(8, 8) { _ =>
+                while jobs.recv_timeout(std.u64.MAX) is .Ok(j) { work(j, own, adds, inbox, waker) }
+            } }
+            let lookups = fork { std.tasks.for_n_bounded(10, 10) { _ =>
+                while sides.recv_timeout(std.u64.MAX) is .Ok(j) { side_work(j, d, inbox, waker) }
+            } }
+            // A turn of the loop once the frame is out, so a poster goes up at once.
+            let nudger = fork { while nudges.recv_timeout(std.u64.MAX) is .Ok(_) { pause_ms(10); tell(inbox, waker, move .Nudge) } }
+            let players = fork { std.tasks.for_n_bounded(4, 4) { _ =>
+                while plays.recv_timeout(std.u64.MAX) is .Ok(p) {
+                    if plays.is_closed() { break }
+                    let _ = busy.fetch_add(1, .AcqRel)
+                    play(p, d, own.base, adds, plays, busy, inbox, waker)
+                }
+            } }
+            status = tui.run(mut rt, mut a, config, wake, inbox,
+                { mut s, mut v => { s.size = (v.width().to_u64(), v.height().to_u64()); s.drawn = s.poster_slot(); s.stale = false; draw(s, mut v) } },
+                { mut s, move msg => { let settled = !s.stale; s.receive(move msg); to_clipboard(mut s); if signals is .Some(w) { heed(mut s, w) }; picture_out(mut s, settled); if s.nudge { s.nudge = false; let _ = nudges.send(1) }; flush(mut s, jobs, sides, plays); s.stale = true; if s.quit { .Quit } else { .Redraw } } },
+                { mut s, ev, rx => { on_event(mut s, ev, rx); picture_out(mut s, false); if s.nudge { s.nudge = false; let _ = nudges.send(1) }; flush(mut s, jobs, sides, plays); s.stale = true; if s.quit { .Quit } else { .Redraw } } })
+            // Not asked to quit: the terminal went away.
+            if !a.quit { if signals is .Some(w) { heed(mut a, w) }; if !a.quit { a.hang_up() } }
+            std.sync.Channel.close(jobs)
+            std.sync.Channel.close(sides)
+            std.sync.Channel.close(plays)
+            std.sync.Channel.close(nudges)
+            // A player being closed forgets its stream before the engine goes.
+            for _ in 0..50u64 { if busy.load(.Acquire) == 0 { break } else { pause_ms(100) } }
+            let left_over = a.unfinished()
+            let s = if left_over == 1 { "" } else { "s" }
+            // Another torflix has the engine when it's neither here nor in the
+            // background: leave that to it.
+            let mine = engine_here()
+            if mine { Native.engine_stop() } else if !shared && !a.keep_downloading { let _ = stop_daemon(d) }
+            unlock_path(app_lock(d))
+            if mine || !shared {
+                if a.keep_downloading {
+                    // Already in the background when the engine isn't here.
+                    if mine && Native.spawn_daemon() == 0 { out_line("torflix: couldn't keep downloading in the background.\n  The downloads resume next time you open torflix-blood.") }
+                    else { out_line("torflix: $left_over download$s continuing in the background.\n  Open torflix-blood to check on them, or run `torflix-blood --stop` to stop them.") }
+                } else if left_over > 0 { out_line("torflix: $left_over unfinished download$s paused, resuming next time you open torflix-blood.") }
+            }
+            // Lookups still waiting on slow sites have nobody left to tell.
+            std.sys.Process.exit(if status == 0 { 0 } else { 1 })
+            let _ = std.tasks.Task.join(move engine)
+            let _ = std.tasks.Task.join(move workers)
+            let _ = std.tasks.Task.join(move lookups)
+            let _ = std.tasks.Task.join(move players)
+            let _ = std.tasks.Task.join(move nudger)
+        }
+        if move signals is .Some(w) { try { std.sys.Signals.close(move w)? } catch { _ => () } }
+        0
+    }
+}
+
+/// The terminal may be gone by now, and nobody is left to tell if it is.
+priv fn out_line(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("$s\n")? } catch { _ => () }
+}
+
+/// Closing the terminal must hand the downloads over, not drop them.
+priv fn open_signals() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    try { .Some(std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?) } catch { _ => .None }
+}
+
+priv fn heed(mut a: App, w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let got: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(w)? } catch { _ => .None }
+    match got {
+        // The whole session is going, and the downloads with it.
+        .Some(.Term) => a.quit = true
+        .Some(_) => a.hang_up()
+        .None => ()
+    }
+}
+
+/// OSC 52: the terminal copies it, over ssh too.
+pub fn osc52(text: str) -> str { "\x1b]52;c;${std.enc.base64_str(std.bytes.of_str(text).view_of(), .Standard)}\x07" }
+
+priv fn to_clipboard(mut a: App) needs { std.sys.Stdio } {
+    if a.clip.len() == 0 { return }
+    try { std.sys.Stdio.write_out(osc52(a.clip))? } catch { _ => () }
+    a.clip = ""
+}
+
+/// Pictures go around the kit, which only knows text.
+priv fn picture_out(mut a: App, settled: bool) needs { std.sys.Stdio } {
+    let text = a.put_picture(settled)
+    if !a.asked_terminal && a.size.0 > 0 && a.gfx == Gfx.Asking { a.asked_terminal = true; text.push(ASK_TERMINAL) }
+    if text.len() > 0 { try { std.sys.Stdio.write_out(text)? } catch { _ => () } }
+}

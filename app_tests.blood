@@ -1,0 +1,365 @@
+namespace torflix
+
+priv fn blank_app(root: str) -> App {
+    App { dirs: Dirs.under(root), sites: ["A", "B"], detected: "mpv", engine_up: true, addons: [Addon.cinemeta()], now: 1_000_000_000 }
+}
+
+priv fn some_titles(n: u64) -> Vec<Title> {
+    let out: Vec<Title> = []
+    for i in 0..n { out.push(Title { id: "tt$i", name: "Film $i", years: "2020" }) }
+    out
+}
+
+priv fn show(eps: u64) -> Details {
+    let episodes: Vec<Episode> = []
+    for i in 0..eps { episodes.push(Episode { season: 1, number: i + 1, title: "Part ${i + 1}", released: "2020-01-01" }) }
+    Details { title: Title { id: "tt9", kind: "series", name: "Show" }, seasons: [Season { number: 0, episodes: [Episode { season: 0, number: 1 }] }, Season { number: 1, episodes }, Season { number: 2, episodes: [Episode { season: 2, number: 1, title: "Back", released: "2020-02-01" }] }] }
+}
+
+priv fn painted(a: App, cols: u16, rows: u16) -> str {
+    let t = tui.TestApp.new<Msg>(cols, rows)
+    let _ = t.draw { mut v => draw(a, mut v) }
+    t.text()
+}
+
+test "percent climbs through the stages and ends at 100" {
+    let last: u64 = 0
+    for s in [Stage.Metadata, Stage.Subtitles, Stage.Starting] {
+        assert s.percent(0.0, 0) >= last
+        // Long into a stage, still short of the next one's start.
+        last = s.percent(600.0, 100)
+        assert last < 100
+    }
+    assert Stage.Playing.percent(0.0, 0) == 100
+}
+
+test "mpv's properties are read" {
+    let p = PlayerState {}
+    assert p.hear(r#"{"event":"property-change","id":1,"name":"time-pos","data":12.5}"#)
+    assert !p.hear(r#"{"event":"property-change","id":1,"name":"time-pos","data":12.9}"#)
+    assert p.hear(r#"{"event":"property-change","id":1,"name":"time-pos","data":13.0}"#)
+    assert p.hear(r#"{"event":"property-change","id":2,"name":"duration","data":888.0}"#)
+    assert p.hear(r#"{"event":"property-change","id":5,"name":"cache-buffering-state","data":140}"#)
+    assert p.position == 13.0 && p.duration == 888.0 && p.buffer == 100
+    // A property going away clears it; a zero length is mpv not knowing yet.
+    assert p.hear(r#"{"event":"property-change","id":1,"name":"time-pos"}"#) && p.position < 0.0
+    let _ = p.hear(r#"{"event":"property-change","id":2,"name":"duration","data":0}"#)
+    assert p.duration < 0.0
+    assert !p.hear(r#"{"request_id":0,"error":"success"}"#) && !p.hear("nonsense")
+    assert clock_of(754) == "12:34" && clock_of(8880) == "2:28:00"
+}
+
+test "each player gets its own flags" {
+    let a = PlayArgs { url: "http://x/1", title: "T", start: 65, subtitle: "/s.srt", socket: "/m.sock", headers: [("User-Agent", "U"), ("Referer", "R"), ("Origin", "O")] }
+    assert join(player_command("mpv --fs", a), " ") == "mpv --fs --no-ytdl --input-ipc-server=/m.sock --force-media-title=T --start=65 --sub-file=/s.srt --user-agent=U --referrer=R --http-header-fields=Origin: O http://x/1"
+    assert join(player_command("/usr/bin/vlc", a), " ") == "/usr/bin/vlc --start-time=65 --sub-file=/s.srt --http-user-agent=U --http-referrer=R --meta-title=T --no-one-instance --play-and-exit http://x/1"
+    assert join(player_command("other", a), " ") == "other http://x/1"
+}
+
+test "a ranked list keeps Letterboxd's order as scores come in, unrated last" {
+    provide { std.sys.Host } {
+        let a = blank_app("/nowhere")
+        a.home = TitleList { state: .Loading, seq: 5, ranked: true, ranking: true }
+        a.receive(move .Titles { seq: 4, list: .Ready(some_titles(1)) })
+        assert a.home.len() == 0
+        a.receive(move .Titles { seq: 5, list: .Ready(some_titles(3)) })
+        assert a.jobs.len() == 1 && a.sides.is_empty()
+        let three = some_titles(3)
+        a.receive(move .Saved(SavedScores { rated: [("tt1", 2.0)], rate: three.clone(), read: three }))
+        assert a.sides.len() == 4 && a.score("tt1") == 2.0
+        if a.home.state is .Ready(v) { assert v[0].id == "tt1" }
+        a.home.cursor = 2
+        a.receive(move .Rated { id: "tt0", score: 0.0 })
+        a.receive(move .Rated { id: "tt1", score: 3.1 })
+        assert a.home.ranking
+        a.receive(move .Rated { id: "tt2", score: 4.2 })
+        let .Ready(v) = a.home.state else { assert false; return }
+        assert !a.home.ranking && v[0].id == "tt2" && v[1].id == "tt1" && v[2].id == "tt0"
+        // The cursor stays on the title it was on.
+        assert a.home.cursor == 0
+    }
+}
+
+test "episodes read as one list, and back goes up one step at a time" {
+    provide { std.sys.Host } {
+        let a = blank_app("/nowhere")
+        a.screen = .Discover
+        a.found = TitleList { state: .Ready([Title { id: "tt9", kind: "series", name: "Show" }]) }
+        a.key(terminal.KEY_ENTER, 0)
+        let seq = match a.open { .Some(o) => o.seq, .None => 0 }
+        a.receive(move .Opened { seq, details: .Ready(show(2)) })
+        let where_: (u64, u64) = match a.open { .Some(o) => (o.season_idx, o.episode_idx), .None => (9, 9) }
+        assert where_ == (1, 0)
+        for _ in 0..3u64 { a.key('j', 0) }
+        let after: (u64, u64) = match a.open { .Some(o) => (o.season_idx, o.episode_idx), .None => (9, 9) }
+        assert after == (2, 0)
+        a.key('k', 0)
+        a.jobs = []
+        a.key(terminal.KEY_ENTER, 0)
+        assert a.jobs.len() == 1 && (a.jobs[0] is .Streams { season: 1, episode: 2, .. })
+        assert has(painted(a, 100, 30), "S01E02")
+        a.key(terminal.KEY_ESCAPE, 0)
+        assert a.screen == Screen.Title && has(painted(a, 100, 30), "Season 1")
+        a.key(terminal.KEY_ESCAPE, 0)
+        assert a.screen == Screen.Discover && a.open.is_none()
+    }
+}
+
+test "an episode watched to the end lines up the next, from the same torrent" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("tfblood")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = blank_app(t.path().clone())
+        a.open = .Some(OpenTitle { title: Title { id: "tt9", kind: "series", name: "Show" }, from: .Home, details: .Ready(show(2)), on_streams: true, picked: .Some((1, 1)), streams: .Ready([Stream { info_hash: "aa", release: "Show.S01", quality: "1080p", file_idx: .Some(0) }]) })
+        a.screen = .Title
+        a.key(terminal.KEY_ENTER, 0)
+        assert a.plays.len() == 1 && a.history.len() == 1 && a.queued.is_some()
+        // Quitting partway doesn't count.
+        let b = a.clone()
+        b.receive(move .Closed { gen: b.gen, finished: false })
+        assert b.up_next.is_none() && b.playing.is_none()
+        a.receive(move .Closed { gen: a.gen, finished: true })
+        assert has(footer_status(a).text, "up next in 10s: Show S01E02")
+        a.jobs = []
+        a.receive(move .Tick(a.now + 9_000_000_000))
+        assert a.jobs.is_empty()
+        a.receive(move .Tick(12_000_000_000))
+        assert a.jobs.len() == 1
+        let want = match a.following { .Some((_, seq)) => seq, .None => 0 }
+        a.receive(move .Streams { seq: want, streams: [Stream { info_hash: "bb", quality: "1080p" }, Stream { info_hash: "aa", file_idx: .Some(1) }], errors: [], done: true })
+        assert a.plays.len() == 2
+        let p = a.plays[1].clone()
+        assert p.label == "Show S01E02 · Part 2"
+        assert (p.source is .Torrent { file: .Some(1), .. })
+    }
+}
+
+test "d on a film waits for its streams, then takes the first torrent" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("tfblood")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = blank_app(t.path().clone())
+        a.home.state = .Ready(some_titles(1))
+        a.key('d', 0)
+        assert a.awaiting.is_some()
+        let seq = match a.open { .Some(o) => o.stream_seq, .None => 0 }
+        a.jobs = []
+        a.receive(move .Streams { seq, streams: [Stream { info_hash: "cc", release: "Film.0" }], errors: [], done: false })
+        assert a.jobs.is_empty()
+        a.receive(move .Streams { seq, streams: [Stream { url: "http://x" }, Stream { info_hash: "cc", release: "Film.0" }], errors: [], done: true })
+        assert a.jobs.len() == 1
+        assert has(match a.jobs[0] { .Download { dest, .. } => dest.clone(), _ => "" }, "/Film 0 (2020)")
+    }
+}
+
+test "results merge as sites answer, filter, and sort" {
+    provide { std.sys.Host } {
+        let a = blank_app("/nowhere")
+        a.screen = .Home
+        a.typing = true
+        for c in ["d", "u", "n", "e"] { a.key(c.byte(0).to_u32(), 0) }
+        a.key(terminal.KEY_ENTER, 0)
+        assert a.screen == Screen.Results && a.jobs.len() == 2 && a.hits_left == 2
+        let seq = a.hits_seq
+        a.receive(move .Hits { seq, hits: [Hit { title: "Dune 1080p", size: 10, seeders: 5, magnet: "magnet:?xt=urn:btih:${"a".repeat(40)}" }], error: "" })
+        a.receive(move .Hits { seq, hits: [Hit { title: "Dune 720p", size: 90, seeders: 50, magnet: "magnet:?xt=urn:btih:${"b".repeat(40)}" }], error: "" })
+        assert a.hits_left == 0 && a.shown_hits()[0].title == "Dune 720p"
+        a.key('f', terminal.MOD_CTRL)
+        a.key('1', 0)
+        assert a.shown_hits().len() == 1
+        assert has(painted(a, 100, 20), "1 of 2")
+        a.key(terminal.KEY_ESCAPE, 0)
+        a.key('m', 0)
+        assert has(painted(a, 100, 24), "Copy a link")
+        a.jobs = []
+        a.key('m', 0)
+        assert a.jobs.len() == 1 && (a.jobs[0] is .Copy { .. }) && a.links.is_none()
+    }
+}
+
+test "quitting asks only while something is downloading" {
+    provide { std.sys.Host } {
+        let a = blank_app("/nowhere")
+        a.torrents = [Torrent { id: 1, name: "Done", finished: true }, Torrent { id: 2, name: "Stream", folder: "${a.dirs.tmp}/tfblood-1", state: "live" }]
+        let b = a.clone()
+        b.key('q', 0)
+        assert b.quit && !b.keep_downloading
+        a.torrents.push(Torrent { id: 3, name: "Going", state: "live", folder: "/dl" })
+        a.key('q', 0)
+        assert !a.quit && has(painted(a, 100, 24), "1 download still going")
+        a.key('y', 0)
+        assert a.quit && a.keep_downloading
+    }
+}
+
+test "typing edits whole characters, and pastes land on one line" {
+    provide { std.sys.Host } {
+        let a = blank_app("/nowhere")
+        a.typing = true
+        a.paste("am\nélie")
+        assert a.query == "am élie"
+        for _ in 0..4u64 { a.key(terminal.KEY_BACKSPACE, 0) }
+        assert a.query == "am "
+        a.key('é', 0)
+        assert a.query == "am é"
+        a.key(terminal.KEY_BACKSPACE, 0)
+        assert a.query == "am "
+        a.key(terminal.KEY_UP, 0)
+        assert a.query == "am "
+        a.key('u', terminal.MOD_CTRL)
+        assert a.query == ""
+    }
+}
+
+test "every page and popup fits every size" {
+    provide { std.sys.Host } {
+        let a = blank_app("/nowhere")
+        a.home.state = .Ready(some_titles(60))
+        a.home.cursor = 40
+        a.torrents = [Torrent { id: 1, name: "A \u{1b}[31mred\u{7} name", state: "live", files: [TorrentFile { name: "a.mkv", length: 5 }, TorrentFile { name: "b.srt", length: 0 }] }]
+        a.history = [Entry { title: "Seen", target: "magnet:?x", at: 0 }]
+        a.links = .None
+        for s in [Screen.Home, Screen.Torrents, Screen.Files, Screen.Results, Screen.History, Screen.Discover, Screen.Title, Screen.Tv, Screen.Addons, Screen.Settings, Screen.Input, Screen.Folder, Screen.Delete, Screen.Quit] {
+            a.screen = s
+            for (c, r) in [(44u16, 8u16), (80, 24), (200, 60), (20, 4)] { assert painted(a, c, r).len() > 0 }
+        }
+        a.help = true
+        assert has(painted(a, 130, 40), "any key closes this") && has(painted(a, 130, 40), "whole season")
+        a.help = false
+        a.screen = .Home
+        let page = painted(a, 90, 20)
+        assert has(page, "Film 40") && has(page, "Browse")
+        a.screen = .Torrents
+        assert !has(painted(a, 90, 20), "\u{1b}[31m")
+    }
+}
+
+test "without a player a torrent is downloaded instead" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("tfblood")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = blank_app(t.path().clone())
+        a.detected = ""
+        a.play_target("magnet:?xt=urn:btih:${"a".repeat(40)}", "Some Film", .None)
+        assert a.plays.is_empty() && a.jobs.len() == 1
+        assert a.jobs[0] is .Download { .. }
+        assert has(a.status, "no player found")
+    }
+}
+
+test "a lost terminal keeps downloads going, and only those" {
+    let a = blank_app("/tmp/x")
+    a.hang_up()
+    assert a.quit && !a.keep_downloading
+    a.torrents = [Torrent { id: 1, name: "Half", state: "live" }]
+    a.hang_up()
+    assert a.keep_downloading
+    a.torrents = [Torrent { id: 1, name: "Half", state: "paused" }]
+    a.hang_up()
+    assert !a.keep_downloading
+}
+
+test "osc 52 wraps the text" { assert osc52("hi") == "\x1b]52;c;aGk=\x07" }
+
+
+test "the number keys open the tabs, and type into a search" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("tfblood")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = blank_app(t.path())
+        a.key('2', 0)
+        assert a.screen == Screen.Torrents
+        a.key('6', 0)
+        assert a.screen == Screen.Settings
+        a.key('1', 0)
+        a.key('/', 0)
+        a.key('2', 0)
+        assert a.screen == Screen.Home && a.query == "2"
+    }
+}
+
+test "ratings show as numbers, each with its name beside it" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("tfblood")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = blank_app(t.path())
+        a.home.state = .Ready(some_titles(3))
+        a.typing = false
+        a.scores.insert("tt0", 3.5)
+        a.tomatoes.insert("tt0", Tomato { percent: 93, audience: 48 })
+        a.tomatoes.insert("tt1", Tomato {})
+        let seen = painted(a, 140, 40)
+        assert has(seen, "3.5       93%        48%") && has(seen, "Letterboxd") && has(seen, "Rotten Tomatoes critics") && has(seen, "Rotten Tomatoes audience") && !has(seen, "-1%") && !has(seen, "-2%") && !has(seen, "★")
+        // With room, both of Rotten Tomatoes' share a line and the name.
+        let roomy = painted(a, 200, 40)
+        assert has(roomy, "critics") && has(roomy, "audience · Rotten Tomatoes") && !has(roomy, "Rotten Tomatoes critics")
+    }
+}
+
+test "D asks where, last used first, and shows where it lands" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("tfblood")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = blank_app(t.path())
+        let (one, two) = (std.path.join(t.path(), "one"), std.path.join(t.path(), "two"))
+        for x in [one.clone(), two.clone()] { std.sys.Fs.make_dir_all(x)? }
+        a.screen = .Folder
+        a.back = .Results
+        a.pending = .Some(Pending { label: "Some Film", target: "magnet:?xt=urn:btih:f0fd1cad0e24b69ff6aaadb9df40c50286327188", note: "2.2 GiB" })
+        a.picker = .Some(Picker.open(one, [one.clone(), two.clone()]))
+        let seen = painted(a, 140, 30)
+        assert has(seen, "Download to") && has(seen, "last used") && has(seen, "└ Some Film/") && has(seen, "2.2 GiB")
+        // Into the browser and back out, without losing the download.
+        a.key('j', 0)
+        a.key('j', 0)
+        a.key(terminal.KEY_ENTER, 0)
+        assert has(painted(a, 140, 30), "Download here")
+        a.key(terminal.KEY_ESCAPE, 0)
+        assert a.screen == Screen.Folder && a.pending.is_some()
+        a.key('j', 0)
+        a.key(terminal.KEY_ENTER, 0)
+        assert a.screen == Screen.Results && a.pending.is_none()
+        assert a.config.recent_dests[0] == a.dirs.tilde(two)
+    }
+}
+
+test "a picture goes up once its cells are blank, and comes down for a popup" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("tfblood")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = blank_app(t.path())
+        a.home.state = .Ready(some_titles(3))
+        a.typing = false
+        a.size = (140, 40)
+        a.heard("\x1b[6;26;11t\x1b[?62;4;22;28;29c")
+        assert a.gfx == Gfx.Sixel && a.cell.0 == 11 && a.cell.1 == 26
+        a.want_poster()
+        assert a.jobs.len() == 1
+        let s = a.poster_slot() ?? Slot { id: "", x: 0, y: 0, cols: 0, rows: 0 }
+        assert s.cols == 35 && s.rows == 22
+        a.arts.insert(a.art_key(s), Art { code: "PIC" })
+        // The frame on screen left no room for it yet.
+        assert a.put_picture(true) == "" && a.nudge
+        a.drawn = a.poster_slot()
+        // Laid out, but maybe not on screen yet.
+        assert a.put_picture(false) == ""
+        assert has(a.put_picture(true), "PIC") && a.put_picture(true) == ""
+        a.help = true
+        let gone = a.put_picture(false)
+        assert gone.len() > 0 && !has(gone, "PIC") && a.shown.is_none()
+    }
+}
+
+test "downloading what is playing waits for the player to close" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("tfblood")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let a = blank_app(t.path())
+        a.play_target("magnet:?xt=urn:btih:${"a".repeat(40)}", "Some Film", .None)
+        a.jobs = []
+        a.receive(move .Later(.Download { target: "magnet:?x", label: "Some Film", dest: "/dl", file: .None, want: .None }))
+        assert a.jobs.is_empty() && a.later.len() == 1
+        a.receive(move .Closed { gen: a.gen, finished: false })
+        assert a.jobs.len() == 1 && a.later.is_empty() && (a.jobs[0] is .Download { .. })
+    }
+}

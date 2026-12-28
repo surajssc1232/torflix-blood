@@ -1,0 +1,331 @@
+/// What every page is built from: framed panels, rows, switches, bars, chips.
+///
+/// Everything here makes lines of coloured text, each exactly as wide as asked,
+/// so panels can stand side by side. Only `put_line` touches the screen.
+namespace torflix
+
+@derive(Copy, Eq)
+pub enum Ink { Plain, Muted, Faint, Accent, Good, Info, Bad, Bright, Dark, Line, Pick, Panel, Track, Tomato, Popcorn }
+
+fn Ink.color(i: Ink) -> tui.Color {
+    match i {
+        .Plain => tui.Color {}
+        .Muted => tui.Color.hex(0xa3a3ab)
+        .Faint => tui.Color.hex(0x686b75)
+        .Accent => tui.Color.hex(0xff8a3d)
+        .Good => tui.Color.hex(0x3ecf8e)
+        .Info => tui.Color.hex(0x58b0ff)
+        .Bad => tui.Color.hex(0xff5f56)
+        .Bright => tui.Color.hex(0xf4f3f0)
+        .Dark => tui.Color.hex(0x1c1008)
+        // Frames and rules.
+        .Line => tui.Color.hex(0x5c606e)
+        // Behind the row under the cursor.
+        .Pick => tui.Color.hex(0x4a2c1a)
+        // Behind a dialog.
+        .Panel => tui.Color.hex(0x1e2027)
+        // The empty part of a bar.
+        .Track => tui.Color.hex(0x474b58)
+        .Tomato => tui.Color.hex(0xff7461)
+        .Popcorn => tui.Color.hex(0xf2c14e)
+    }
+}
+
+pub struct Bit {
+    pub text: str
+    pub ink: Ink = .Plain
+    pub bold: bool = false
+    pub back: Ink = .Plain
+    /// A poster's own colours, over `ink` and `back`.
+    pub dots: Option<(tui.Color, tui.Color)> = .None
+}
+
+fn plain(s: str) -> Bit { Bit { text: s.clone() } }
+fn muted(s: str) -> Bit { Bit { text: s.clone(), ink: .Muted } }
+fn inked(s: str, ink: Ink) -> Bit { Bit { text: s.clone(), ink } }
+fn bold(s: str) -> Bit { Bit { text: s.clone(), bold: true } }
+fn strong(s: str, ink: Ink) -> Bit { Bit { text: s.clone(), ink, bold: true } }
+/// Where the typing goes.
+fn caret() -> Bit { inked("▏", .Accent) }
+/// A word on a filled background.
+fn chip(s: str, back: Ink) -> Bit { Bit { text: " $s ", ink: .Dark, back, bold: true } }
+
+fn wide(s: str) -> u64 { std.text.str_width(s) }
+fn bits_wide(v: Vec<Bit>) -> u64 { let n: u64 = 0; for b in v { n += wide(b.text) }; n }
+
+/// `s` in `w` columns: cut with an ellipsis, or padded out.
+fn left(s: str, w: u64) -> str {
+    let t = clip(s, w)
+    let n = wide(t)
+    if n < w { t.push(" ".repeat(w - n)) }
+    t
+}
+fn right(s: str, w: u64) -> str {
+    let n = wide(s)
+    if n >= w { s.clone() } else { "${" ".repeat(w - n)}$s" }
+}
+fn clip(s: str, w: u64) -> str {
+    if wide(s) <= w { return s.clone() }
+    ui.tokens.fit(s, w, .Right).clone()
+}
+/// The end of what is being typed, so the caret stays in view.
+fn tail(s: str, w: u64) -> str {
+    if wide(s) <= w { return s.clone() }
+    ui.tokens.fit(s, w, .Left).clone()
+}
+
+/// Words laid out in lines no wider than `w`.
+fn wrapped(s: str, w: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    for word in std.text.split_whitespace(s) {
+        if line.len() > 0 && wide(line) + 1 + wide(word) > w { out.push(line.clone()); line = "" }
+        if line.len() > 0 { line.push(" ") }
+        line.push(word)
+    }
+    if line.len() > 0 { out.push(line) }
+    out
+}
+
+/// At most `n` lines of `s`, the last one saying so when there was more.
+fn wrapped_to(s: str, w: u64, n: u64) -> Vec<str> {
+    let all = wrapped(s, w)
+    if all.len() <= n { return all }
+    if n == 0 { return [] }
+    let out = all[0..n].to_vec()
+    out[n - 1] = clip("${all[n - 1]} ${all[n]} ${"…".repeat(w)}", w)
+    out
+}
+
+/// Release names have dots for spaces, and nowhere else to break.
+fn spaced(s: str) -> str { if has(s, " ") { s.clone() } else { std.text.replace(s, ".", " ") } }
+
+/// `bits` in exactly `room` columns. `back` fills in behind them.
+fn fitted(bits: Vec<Bit>, room: u64, heavy: bool, back: Ink) -> Vec<Bit> {
+    let out: Vec<Bit> = []
+    let left_over = room
+    for b in bits {
+        if left_over == 0 { break }
+        if b.dots.is_some() { out.push(b.clone()); left_over -= 1; continue }
+        // Titles come from strangers: nothing in them may reach the terminal raw.
+        let clean = std.bytes.Bytes.new()
+        terminal.push_sanitized(mut clean, b.text, false)
+        let t = clip(std.text.from_utf8_lossy(clean.view_of()), left_over)
+        left_over -= std.num.min(wide(t), left_over)
+        let under = if b.back == Ink.Plain { back } else { b.back }
+        // The terminal's own text colour is only sure to show on its own background.
+        let ink = if b.ink == Ink.Plain && under != Ink.Plain { Ink.Bright } else { b.ink }
+        out.push(Bit { text: t, ink, back: under, bold: b.bold || heavy })
+    }
+    if left_over > 0 { out.push(Bit { text: " ".repeat(left_over), back }) }
+    out
+}
+
+fn put_line(mut v: tui.View<Msg>, line: Vec<Bit>, w: u64) {
+    v.rich(.{ width: .Fixed(w.to_u16()), height: .Fixed(1) }) { mut v =>
+        for b in fitted(line, w, false, .Plain) {
+            if b.dots is .Some((on, off)) { v.span(b.text, tui.Style { foreground: on, background: off }) }
+            else { v.span(b.text, tui.Style { foreground: b.ink.color(), background: b.back.color(), bold: b.bold }) }
+        }
+    }
+}
+
+// Rows
+
+pub struct Row {
+    pub line: Vec<Bit> = []
+    /// Right-aligned on the same line.
+    pub right: Vec<Bit> = []
+    pub picked: bool = false
+    /// The second line of the row above: lit with it, but not marked again.
+    pub more: bool = false
+    /// A rule carries a section's name across the panel.
+    pub rule: bool = false
+}
+
+/// One row, `w` wide: a marker under the cursor, the line, what is right-aligned.
+fn row_line(row: Row, w: u64, lit: bool) -> Vec<Bit> {
+    if row.rule {
+        let line: Vec<Bit> = [plain(" ")]
+        line.append_move(row.line.clone())
+        line.push(plain(" "))
+        let ends = bits_wide(row.right)
+        let used = bits_wide(line) + ends + 2
+        if used < w { line.push(inked("─".repeat(w - used), .Track)); line.push(plain(" ")) }
+        line.append_move(row.right.clone())
+        return fitted(line, w, false, .Plain)
+    }
+    let picked = row.picked && lit
+    let back = if picked { Ink.Pick } else { Ink.Plain }
+    let out = fitted([if picked && !row.more { strong("❯ ", .Accent) } else { plain("  ") }], 2, false, back)
+    let body = w - 3
+    let ends = std.num.min(bits_wide(row.right), body)
+    let gap: u64 = if ends > 0 && ends + 2 < body { 2 } else { 0 }
+    out.append_move(fitted(row.line, body - ends - gap, row.picked, back))
+    out.append_move(fitted([], gap, false, back))
+    out.append_move(fitted(row.right, ends, false, back))
+    out.append_move(fitted([], 1, false, back))
+    out
+}
+
+// Panels
+
+pub struct Frame {
+    /// Set into the top edge, left and right.
+    pub title: Vec<Bit> = []
+    pub ends: Vec<Bit> = []
+    /// Set into the bottom edge, on the right.
+    pub foot: Vec<Bit> = []
+    pub ink: Ink = .Line
+    pub back: Ink = .Plain
+    /// Which lines of the right edge show how far a list has scrolled.
+    pub thumb: Option<(u64, u64)> = .None
+}
+
+priv fn edge(l: str, r: str, start: Vec<Bit>, ends: Vec<Bit>, w: u64, f: Frame) -> Vec<Bit> {
+    let out: Vec<Bit> = [inked("$l─", f.ink)]
+    let room = w - 4
+    let en = bits_wide(ends)
+    // Something has to go when there isn't room for both, and it's the right end.
+    let show = en > 0 && en + 2 + (if start.is_empty() { 0 } else { 10 }) <= room
+    let for_start = if show { room - en - 2 } else { room }
+    let used: u64 = 0
+    if !start.is_empty() && for_start > 3 {
+        let n = std.num.min(bits_wide(start), for_start - 2)
+        out.push(plain(" "))
+        out.append_move(fitted(start, n, false, f.back))
+        out.push(plain(" "))
+        used = n + 2
+    }
+    out.push(inked("─".repeat(for_start - used), f.ink))
+    if show { out.push(plain(" ")); out.append_move(ends.clone()); out.push(plain(" ")) }
+    out.push(inked("─$r", f.ink))
+    fitted(out, w, false, f.back)
+}
+
+/// `lines` inside a frame `w` by `h`. Lines are `w - 2` wide, edge to edge.
+fn framed(f: Frame, lines: Vec<Vec<Bit>>, w: u64, h: u64) -> Vec<Vec<Bit>> {
+    let out: Vec<Vec<Bit>> = [edge("╭", "╮", f.title, f.ends, w, f)]
+    for y in 0..h - 2 {
+        let line: Vec<Bit> = [inked("│", f.ink)]
+        line.append_move(fitted(if y < lines.len() { lines[y].clone() } else { [] }, w - 2, false, f.back))
+        let on = match f.thumb { .Some((from, n)) => y >= from && y < from + n, .None => false }
+        line.push(if on { inked("┃", .Accent) } else { inked("│", f.ink) })
+        out.push(fitted(line, w, false, f.back))
+    }
+    out.push(edge("╰", "╯", [], f.foot, w, f))
+    out
+}
+
+/// Text set in from a frame's edge.
+fn inset(lines: Vec<Vec<Bit>>) -> Vec<Vec<Bit>> {
+    let out: Vec<Vec<Bit>> = []
+    for l in lines { let x: Vec<Bit> = [plain(" ")]; x.append_move(l.clone()); out.push(x) }
+    out
+}
+
+/// A page's main panel, and what stands above it.
+pub struct Sheet {
+    pub above: Vec<Vec<Bit>> = []
+    pub frame: Frame = Frame {}
+    /// Stays put while the rows scroll under it.
+    pub top: Vec<Row> = []
+    pub rows: Vec<Row> = []
+    pub focus: Option<u64> = .None
+    pub lit: bool = false
+    /// Said in the middle of the panel when there are no rows: what is so, then
+    /// what to do about it.
+    pub empty: Vec<Bit> = []
+}
+
+fn Sheet.add(mut s: Sheet, line: Vec<Bit>) { s.rows.push(Row { line: line.clone() }) }
+fn Sheet.blank(mut s: Sheet) { s.rows.push(Row {}) }
+fn Sheet.section(mut s: Sheet, name: str, right: Vec<Bit>) { s.rows.push(Row { line: [strong(name, .Accent)], right: right.clone(), rule: true }) }
+/// "3 of 50" in the bottom edge.
+fn Sheet.place(mut s: Sheet, at: u64, n: u64) { if n > 0 { s.frame.foot = [plain("${at + 1}"), muted(" of $n")] } }
+
+/// The list, scrolled so the focus is in view, as `h` lines `w` wide.
+fn sheet_lines(s: Sheet, w: u64, h: u64) -> Vec<Vec<Bit>> {
+    let out: Vec<Vec<Bit>> = []
+    for l in s.above { if out.len() + 4 < h { out.push(fitted(l, w, false, .Plain)) } }
+    let tall = h - out.len()
+    let inside = tall - 2
+    let lines: Vec<Vec<Bit>> = []
+    let f = s.frame.clone()
+    if s.rows.is_empty() && !s.empty.is_empty() {
+        let up = std.num.max(s.top.len(), if inside > s.empty.len() + 1 { (inside - s.empty.len()) * 2 / 5 } else { 0 })
+        for y in 0..up { lines.push(if y < s.top.len() { row_line(s.top[y], w - 2, false) } else { [] }) }
+        for b in s.empty {
+            for t in wrapped_to(b.text, w - 6, 4) { lines.push([plain(" ".repeat((w - 2 - std.num.min(wide(t), w - 2)) / 2)), Bit { text: t.clone(), ink: b.ink, bold: b.bold }]) }
+        }
+        out.append_move(framed(f, lines, w, tall))
+        return out
+    }
+    let fixed = std.num.min(s.top.len(), inside - std.num.min(inside, 2))
+    let room = inside - fixed
+    let n = s.rows.len()
+    let top: u64 = 0
+    if s.focus is .Some(i) {
+        // A few rows of what comes next stay in view below the cursor.
+        let want = i + std.num.min(room / 4, 4) + 1
+        if want > room && n > room { top = std.num.min(want - room, n - room) }
+    }
+    for y in 0..fixed { lines.push(row_line(s.top[y], w - 2, false)) }
+    for i in top..std.num.min(n, top + room) { lines.push(row_line(s.rows[i], w - 2, s.lit)) }
+    if n > room && room > 0 {
+        let thumb = std.num.max(1, room * room / n)
+        f.thumb = .Some((fixed + top * (room - thumb) / (n - room), thumb))
+    }
+    out.append_move(framed(f, lines, w, tall))
+    out
+}
+
+// Small ones
+
+/// A thin bar, `w` cells, filled to `frac` with half a cell to spare.
+fn rail(frac: f64, w: u64, ink: Ink) -> Vec<Bit> {
+    let f = if frac < 0.0 { 0.0 } else if frac > 1.0 { 1.0 } else { frac }
+    let n = (f * (w * 2).to_f64() + 0.5).to_u64()
+    let (whole, half) = (n / 2, n % 2)
+    [inked("━".repeat(whole), ink), inked("╸".repeat(half), ink), inked("─".repeat(w - whole - half), .Track)]
+}
+
+/// On, with its knob to the right, or off.
+fn switch_bits(on: bool) -> Vec<Bit> {
+    if on { [inked("━━", .Good), inked("●", .Good), plain("  on ")] } else { [inked("●", .Muted), inked("──", .Track), muted("  off")] }
+}
+
+/// A name, dots, and its value at the far end.
+fn fact(name: str, value: Bit, w: u64) -> Vec<Bit> {
+    let room = w - std.num.min(w, wide(name) + 5)
+    let v = Bit { text: tail(value.text, room), ink: value.ink, bold: value.bold }
+    let dots = w - std.num.min(w, wide(name) + wide(v.text) + 2)
+    [muted(name), inked(" ${"·".repeat(dots)} ", .Track), v]
+}
+
+/// Turns while something is on its way. The clock ticks four times a second.
+fn spinner(now: u64) -> str { let marks = ["◐", "◓", "◑", "◒"]; marks[now / 250_000_000 % 4].clone() }
+
+/// A key and what it does, as in the line along the bottom.
+fn key_bits(k: str, what: str) -> Vec<Bit> { [strong(k, .Accent), muted(" $what")] }
+
+/// A line of a dialog that a key, or the cursor, chooses.
+fn choice(k: str, what: str, note: str, picked: bool, ink: Ink, w: u64) -> Vec<Bit> {
+    let back = if picked { Ink.Pick } else { Ink.Panel }
+    let line: Vec<Bit> = [if picked { strong(" ❯ ", ink) } else { plain("   ") }, strong(left(k, 5), ink), Bit { text: what.clone(), bold: picked }]
+    if note.len() > 0 { line.push(muted("  $note")) }
+    fitted(line, w, false, back)
+}
+
+/// A dialog in the middle of the screen: `lines` in a frame on its own ground.
+fn put_dialog(f: Frame, lines: Vec<Vec<Bit>>, w: u64, mut v: tui.View<Msg>) {
+    let card = f.clone()
+    card.back = .Panel
+    let all: Vec<Vec<Bit>> = [[]]
+    all.append_move(lines.clone())
+    all.push([])
+    let n = all.len() + 2
+    v.overlay("panel", tui.Overlay { width: .Fixed(w.to_u16()), background: Ink.Panel.color() }) { mut v =>
+        for l in framed(card, all, w, n) { put_line(mut v, l, w) }
+    }
+}

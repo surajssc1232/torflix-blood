@@ -1,0 +1,1007 @@
+/// What torflix is showing and how it answers replies. Nothing here waits: work
+/// goes into the outboxes, which `main` hands to the background after each key
+/// and message.
+namespace torflix
+
+@derive(Copy, Eq)
+pub enum Screen { Home, Torrents, Files, Results, History, Discover, Title, Tv, Addons, Settings, Input, Folder, Delete, Quit }
+
+@derive(Copy, Eq)
+pub enum InputFor { Torrent, Playlist, Addon, DownloadDir, DownloadTo }
+
+@derive(Copy, Eq)
+pub enum SortBy { Seeders, Name, Size }
+
+pub fn SortBy.label(s: SortBy) -> str { match s { .Seeders => "seeded", .Name => "alphabetical", .Size => "large" } }
+
+pub struct TitleList {
+    pub label: str = "browse"
+    pub name: str = ""
+    pub state: Load<Vec<Title>> = .Idle
+    pub seq: u64 = 0
+    pub cursor: u64 = 0
+    /// Kept in the order of its Letterboxd scores.
+    pub ranked: bool = false
+    /// Some of those scores are still to come.
+    pub ranking: bool = false
+}
+
+pub fn TitleList.len(l: TitleList) -> u64 { match l.state { .Ready(v) => v.len(), _ => 0 } }
+
+pub fn TitleList.picked(l: TitleList) -> Option<Title> {
+    match l.state { .Ready(v) => if l.cursor < v.len() { .Some(v[l.cursor].clone()) } else { .None }, _ => .None }
+}
+
+pub struct OpenTitle {
+    pub title: Title
+    pub from: Screen
+    pub details: Load<Details> = .Loading
+    pub seq: u64 = 0
+    pub on_streams: bool = false
+    pub season_idx: u64 = 0
+    pub episode_idx: u64 = 0
+    pub streams: Load<Vec<Stream>> = .Idle
+    pub errors: Vec<str> = []
+    /// More sites are still to answer.
+    pub more: bool = false
+    pub stream_seq: u64 = 0
+    /// Season and episode the streams are for; episode 0 is the whole season.
+    pub picked: Option<(u64, u64)> = .None
+    pub cursor: u64 = 0
+}
+
+pub fn OpenTitle.seasons(o: OpenTitle) -> Vec<Season> { match o.details { .Ready(d) => d.seasons.clone(), _ => [] } }
+
+pub struct Preview {
+    pub hit: Hit
+    pub seq: u64
+    pub files: Load<Vec<TorrentFile>> = .Loading
+    pub cursor: u64 = 0
+    pub by_size: bool = false
+}
+
+pub struct NowPlaying {
+    pub gen: u64
+    pub title: str
+    pub stage: Stage = .Metadata
+    pub since: u64 = 0
+    pub torrent: Option<u64> = .None
+    pub player: PlayerState = PlayerState {}
+}
+
+pub struct NextUp {
+    pub title: Title
+    pub episode: Episode
+    pub seasons: Vec<Season>
+    /// The torrent the last episode played from: the next one should match it.
+    pub hash: str
+    pub quality: str
+}
+
+pub struct Links {
+    pub title: str
+    pub items: Vec<(LinkKind, str)>
+}
+
+/// A download waiting for its folder. No target: it waits for the title's streams.
+pub struct Pending {
+    /// Size and seeders, when they are known.
+    pub note: str = ""
+    pub label: str
+    pub target: str = ""
+    pub file: Option<u64> = .None
+    pub want: Option<Want> = .None
+}
+
+pub struct App {
+    pub dirs: Dirs
+    pub config: Config = Config {}
+    pub env_player: str = ""
+    pub env_downloads: str = ""
+    pub sites: Vec<str> = []
+    /// The first player found on PATH.
+    pub detected: str = ""
+
+    pub screen: Screen = .Home
+    pub back: Screen = .Home
+    pub status: str = ""
+    pub help: bool = false
+    pub help_at: u64 = 0
+    pub now: u64 = 0
+    pub seq: u64 = 0
+    pub jobs: Vec<Job> = []
+    pub sides: Vec<Side> = []
+    pub plays: Vec<Play> = []
+    pub quit: bool = false
+    pub keep_downloading: bool = false
+    /// Text for the terminal to put on the clipboard, sent between two frames.
+    pub clip: str = ""
+
+    pub typing: bool = false
+    pub query: str = ""
+    pub home: TitleList = TitleList {}
+    pub home_index: u64 = 0
+    pub found: TitleList = TitleList {}
+    pub browse_index: Option<u64> = .None
+    pub open: Option<OpenTitle> = .None
+    pub addons: Vec<Addon> = []
+    pub favorites: Vec<Favorite> = []
+    /// Letterboxd scores by IMDb id. -1 while being fetched, 0 when there is none.
+    pub scores: Map<str, f64> = Map.new()
+    /// Rotten Tomatoes scores by IMDb id; -1 while asked for, or when there is none.
+    pub tomatoes: Map<str, Tomato> = Map.new()
+    pub matching: Set<str> = Set.new()
+    /// Posters ready for the screen, by `art_key`.
+    pub arts: Map<str, Art> = Map.new()
+    pub art_asked: Set<str> = Set.new()
+    pub gfx: Gfx = .Asking
+    pub sixel: bool = false
+    /// A cell in pixels, 0 when unknown.
+    pub cell: (u64, u64) = NO_CELL
+    /// The screen in cells.
+    pub size: (u64, u64) = NO_CELL
+    /// The place the last frame left for a picture, and the picture on screen.
+    pub drawn: Option<Slot> = .None
+    pub shown: Option<Slot> = .None
+    pub nudged: bool = false
+    pub nudge: bool = false
+    /// Something changed since the last frame was drawn.
+    pub stale: bool = false
+    pub asked_terminal: bool = false
+    pub asked_at: u64 = 0
+
+    pub hits: Vec<Hit> = []
+    pub hits_seq: u64 = 0
+    pub hits_query: str = ""
+    pub hits_left: u64 = 0
+    pub hits_errors: Vec<str> = []
+    pub hits_cursor: u64 = 0
+    pub hits_sort: SortBy = .Seeders
+    pub hits_filter: str = ""
+    pub filtering: bool = false
+    pub preview: Option<Preview> = .None
+
+    pub engine_up: bool = false
+    pub torrents: Vec<Torrent> = []
+    pub torrent_cursor: u64 = 0
+    pub file_cursor: u64 = 0
+    pub files_of: u64 = 0
+    pub delete_choice: u64 = 0
+
+    pub history: Vec<Entry> = []
+    pub history_cursor: u64 = 0
+
+    pub channels: Load<Vec<TvChannel>> = .Idle
+    pub tv_errors: Vec<str> = []
+    pub tv_seq: u64 = 0
+    pub tv_cursor: u64 = 0
+    pub tv_filter: str = ""
+    pub tv_filtering: bool = false
+    pub tv_manage: bool = false
+    pub playlist_cursor: u64 = 0
+
+    pub addon_cursor: u64 = 0
+    pub setting_cursor: u64 = 0
+
+    pub input: str = ""
+    pub input_for: InputFor = .Torrent
+    pub picker: Option<Picker> = .None
+    pub pending: Option<Pending> = .None
+    /// A film being downloaded as soon as its streams are in: label and folder.
+    pub awaiting: Option<(str, str)> = .None
+    /// Downloads of what is playing now, for when it closes.
+    pub later: Vec<Job> = []
+    pub links: Option<Links> = .None
+
+    pub playing: Option<NowPlaying> = .None
+    pub gen: u64 = 0
+    /// Peers and speed of the stream playing.
+    pub feed: str = ""
+    /// What follows the episode playing now.
+    pub queued: Option<NextUp> = .None
+    /// The episode counting down, and when it starts.
+    pub up_next: Option<(NextUp, u64)> = .None
+    /// The next episode's streams, being looked for.
+    pub following: Option<(NextUp, u64)> = .None
+}
+
+pub fn App.next_seq(mut a: App) -> u64 { a.seq += 1; a.seq }
+
+/// Down or up `delta` rows, staying on the list.
+pub fn step(at: u64, delta: i64, len: u64) -> u64 {
+    if len == 0 { return 0 }
+    let to = at.to_i64() + delta
+    if to < 0 { 0 } else { std.num.min(to.to_u64(), len - 1) }
+}
+
+pub fn App.downloads_dir(a: App) -> str {
+    if a.env_downloads.len() > 0 { return a.dirs.expand(a.env_downloads) }
+    if a.config.download_dir.len() > 0 { a.dirs.expand(a.config.download_dir) } else { a.dirs.downloads.clone() }
+}
+
+pub fn App.player(a: App) -> str {
+    if a.env_player.len() > 0 { return a.env_player.clone() }
+    if a.config.player.len() > 0 { a.config.player.clone() } else { a.detected.clone() }
+}
+
+// Home and lists of titles
+
+pub fn App.home_count(a: App) -> u64 { BROWSE.len() + (if a.config.letterboxd_user.len() > 0 { 1 } else { 0 }) }
+
+pub fn App.load_home(mut a: App, which: u64, force: bool) {
+    let i = which % a.home_count()
+    let seq = a.next_seq()
+    a.home_index = i
+    if i < BROWSE.len() {
+        a.home = TitleList { name: std.text.lower(BROWSE[i].0), state: .Loading, seq, ranked: ranked_list(i), ranking: ranked_list(i) }
+        a.jobs.push(.Browse { seq, index: i })
+    } else {
+        a.home = TitleList { name: "${a.config.letterboxd_user}'s watchlist", state: .Loading, seq }
+        a.jobs.push(.Watchlist { seq, user: a.config.letterboxd_user.clone(), force })
+    }
+}
+
+/// Cinemeta's top rated films are put in Letterboxd's order.
+pub fn ranked_list(i: u64) -> bool { same(BROWSE[i].0, "top rated movies") }
+
+pub fn App.open_browse(mut a: App, which: u64) {
+    let i = which % BROWSE.len()
+    let seq = a.next_seq()
+    a.browse_index = .Some(i)
+    a.found = TitleList { label: "list", name: std.text.lower(BROWSE[i].0), state: .Loading, seq, ranked: ranked_list(i), ranking: ranked_list(i) }
+    a.jobs.push(.Browse { seq, index: i })
+    a.screen = .Discover
+}
+
+pub fn App.open_favorites(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
+    a.favorites = load_favorites(a.dirs)
+    let items: Vec<Title> = []
+    for f in a.favorites { items.push(Title { id: f.id.clone(), kind: f.kind.clone(), name: f.name.clone(), years: f.year.clone() }) }
+    a.browse_index = .None
+    a.found = TitleList { label: "list", name: "favorites", state: .Ready(items), seq: a.next_seq() }
+    a.screen = .Discover
+}
+
+pub fn App.search_titles(mut a: App, q: str) {
+    let seq = a.next_seq()
+    a.browse_index = .None
+    a.found = TitleList { label: "search", name: q.clone(), state: .Loading, seq }
+    a.jobs.push(.Find { seq, query: q.clone(), addons: a.addons.clone() })
+    a.screen = .Discover
+}
+
+pub fn App.search_torrents(mut a: App, q: str) {
+    if q.trim().len() == 0 { return }
+    let seq = a.next_seq()
+    a.hits = []
+    a.hits_seq = seq
+    a.hits_query = q.trim()
+    a.hits_left = a.sites.len()
+    a.hits_errors = []
+    a.hits_cursor = 0
+    a.hits_sort = .Seeders
+    a.hits_filter = ""
+    a.filtering = false
+    a.preview = .None
+    for s in a.sites { a.jobs.push(.Search { seq, site: s.clone(), query: q.trim() }) }
+    a.screen = .Results
+    a.status = ""
+}
+
+/// The title under the cursor, on the home screen, a list, or its own page.
+pub fn App.picked_title(a: App) -> Option<Title> {
+    match a.screen {
+        .Home => a.home.picked()
+        .Discover => a.found.picked()
+        .Title => match a.open { .Some(o) => .Some(o.title.clone()), .None => .None }
+        _ => .None
+    }
+}
+
+pub fn App.star(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(t) = a.picked_title() else { return }
+    if t.id.starts_with("lb:") { a.status = "still matching this film, try again in a moment"; return }
+    let on = toggle_favorite(mut a.favorites, move Favorite { id: t.id.clone(), kind: t.kind.clone(), name: t.name.clone(), year: t.year().clone(), added_at: now_secs() })
+    save_favorites(a.dirs, a.favorites)
+    a.status = if on { "✓ added ${t.name} to favorites" } else { "removed ${t.name} from favorites" }
+}
+
+/// Ask for the scores and matches of the titles around the cursor.
+pub fn App.want_scores(mut a: App) {
+    let list = match a.screen { .Home => a.home.clone(), .Discover => a.found.clone(), _ => return }
+    let .Ready(items) = list.state else { return }
+    let from = if list.ranked || list.cursor < 20 { 0 } else { list.cursor - 20 }
+    let to = if list.ranked { items.len() } else { std.num.min(items.len(), list.cursor + 40) }
+    a.want(items[from..to].to_vec())
+}
+
+fn App.want(mut a: App, titles: Vec<Title>) {
+    let ask: Vec<Title> = []
+    for t in titles {
+        if t.id.starts_with("lb:") {
+            if a.matching.insert(t.id.clone()) { a.sides.push(.Match(t.clone())) }
+        } else if t.id.starts_with("tt") && !a.scores.contains(t.id) {
+            a.scores.insert(t.id.clone(), -1.0)
+            a.tomatoes.insert(t.id.clone(), Tomato {})
+            ask.push(t.clone())
+        }
+    }
+    if !ask.is_empty() { a.jobs.push(.Scores(ask)) }
+}
+
+pub fn App.score(a: App, id: str) -> f64 { a.scores.get(id) ?? 0.0 }
+
+priv fn points(scores: Map<str, f64>, id: str) -> u64 { (std.num.max(scores.get(id) ?? 0.0, 0.0) * 1000.0).to_u64() }
+
+/// Best score first; titles without one keep their order, after the rest.
+pub fn sort_by_score(mut items: Vec<Title>, scores: Map<str, f64>) {
+    items.sort_by { x, y => std.Ord.cmp(points(scores, y.id), points(scores, x.id)) }
+}
+
+/// Keep a list in Letterboxd's order as the scores come in, with the cursor on
+/// its title.
+priv fn keep_ranked(mut l: TitleList, scores: Map<str, f64>) {
+    if !l.ranked { return }
+    let .Ready(items) = l.state.clone() else { return }
+    l.ranking = items.any { t => t.id.starts_with("tt") && (scores.get(t.id) ?? -1.0) < 0.0 }
+    let at = if l.cursor > 0 && l.cursor < items.len() { items[l.cursor].id.clone() } else { "" }
+    sort_by_score(mut items, scores)
+    if at.len() > 0 { if items.find_index({ t => t.id == at }) is .Some(i) { l.cursor = i } }
+    l.state = .Ready(items)
+}
+
+// A title
+
+pub fn App.open_title(mut a: App, t: Title) {
+    if t.id.starts_with("lb:") { a.status = "still matching this film, try again in a moment"; return }
+    let seq = a.next_seq()
+    a.open = .Some(OpenTitle { title: t.clone(), from: a.screen, seq, on_streams: !t.is_series() })
+    a.jobs.push(.Open { seq, title: t.clone(), addons: a.addons.clone() })
+    a.want([t.clone()])
+    a.screen = .Title
+    a.awaiting = .None
+    if !t.is_series() { a.load_streams(0, 0) }
+}
+
+pub fn App.load_streams(mut a: App, season: u64, episode: u64) {
+    let .Some(o) = a.open.clone() else { return }
+    if o.picked == Option.Some((season, episode)) { return }
+    let seq = a.next_seq()
+    o.streams = .Loading
+    o.errors = []
+    o.more = true
+    o.stream_seq = seq
+    o.picked = .Some((season, episode))
+    o.cursor = 0
+    a.jobs.push(.Streams { seq, title: o.title.clone(), season, episode, addons: a.addons.clone(), seasons: o.seasons() })
+    a.open = .Some(o)
+}
+
+pub fn OpenTitle.move_by(mut o: OpenTitle, down: bool) {
+    if o.on_streams {
+        let n = match o.streams { .Ready(v) => v.len(), _ => 0 }
+        o.cursor = step(o.cursor, if down { 1 } else { -1 }, n)
+        return
+    }
+    // The seasons read as one list: stepping off the end of one lands in the next.
+    let seasons = o.seasons()
+    if o.season_idx >= seasons.len() { return }
+    if down {
+        if o.episode_idx + 1 < seasons[o.season_idx].episodes.len() { o.episode_idx += 1; return }
+        for i in o.season_idx + 1..seasons.len() {
+            if !seasons[i].episodes.is_empty() { o.season_idx = i; o.episode_idx = 0; return }
+        }
+    } else {
+        if o.episode_idx > 0 { o.episode_idx -= 1; return }
+        let i = o.season_idx
+        while i > 0 {
+            i -= 1
+            if !seasons[i].episodes.is_empty() { o.season_idx = i; o.episode_idx = seasons[i].episodes.len() - 1; return }
+        }
+    }
+}
+
+pub fn App.title_enter(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(o) = a.open.clone() else { return }
+    if o.on_streams { a.play_stream(); return }
+    let seasons = o.seasons()
+    if o.season_idx >= seasons.len() || o.episode_idx >= seasons[o.season_idx].episodes.len() { return }
+    let ep = seasons[o.season_idx].episodes[o.episode_idx].clone()
+    a.load_streams(ep.season, ep.number)
+    a.show_streams(true)
+}
+
+pub fn App.show_streams(mut a: App, on: bool) {
+    if a.open.clone() is .Some(o) { o.on_streams = on; a.open = .Some(o) }
+}
+
+pub fn App.season_pack(mut a: App) {
+    let .Some(o) = a.open.clone() else { return }
+    if !o.title.is_series() { return }
+    let seasons = o.seasons()
+    let season = match o.picked {
+        .Some((s, _)) if o.on_streams => s
+        _ => if o.season_idx < seasons.len() { seasons[o.season_idx].number } else { a.status = "still loading the seasons"; return }
+    }
+    a.load_streams(season, 0)
+    a.show_streams(true)
+}
+
+pub fn App.title_back(mut a: App) {
+    let .Some(o) = a.open.clone() else { a.screen = .Home; return }
+    if o.on_streams && o.title.is_series() { a.show_streams(false); return }
+    a.awaiting = .None
+    a.open = .None
+    a.screen = if o.from == Screen.Title { Screen.Home } else { o.from }
+}
+
+/// What a play or download from this page is called: "Severance S01E02 · Half Loop".
+pub fn OpenTitle.label(o: OpenTitle) -> str {
+    let .Some((s, e)) = o.picked else { return o.title.label() }
+    if !o.title.is_series() { return o.title.label() }
+    if e == 0 { return "${o.title.name} S${pad2(s)}" }
+    for x in o.seasons() {
+        for ep in x.episodes { if ep.season == s && ep.number == e { return ep.label(o.title.name) } }
+    }
+    "${o.title.name} S${pad2(s)}E${pad2(e)}"
+}
+
+pub fn OpenTitle.stream(o: OpenTitle) -> Option<Stream> {
+    match o.streams { .Ready(v) => if o.cursor < v.len() { .Some(v[o.cursor].clone()) } else { .None }, _ => .None }
+}
+
+// Playing
+
+priv fn App.record(mut a: App, title: str, target: str, dest: str) needs { std.sys.Fs, std.sys.Clock } {
+    a.history = load_history(a.dirs)
+    push_entry(mut a.history, move Entry { title: title.clone(), target: target.clone(), download: dest.len() > 0, dest: a.dirs.tilde(dest), at: now_secs() })
+    save_history(a.dirs, a.history)
+}
+
+pub fn App.start(mut a: App, label: str, source: Source, subs: Option<SubsFor>, next: Option<NextUp>) {
+    let player = a.player()
+    if player.len() == 0 { a.status = "✗ no player found: install mpv or vlc"; return }
+    a.gen += 1
+    a.up_next = .None
+    a.following = .None
+    a.queued = next.clone()
+    a.feed = ""
+    a.playing = .Some(NowPlaying { gen: a.gen, title: label.clone(), since: a.now })
+    a.status = ""
+    a.plays.push(Play { gen: a.gen, label: label.clone(), source: source.clone(), player, subs: subs.clone() })
+}
+
+/// Without a player there is nothing to stream to, so download it for good.
+priv fn App.keep_instead(mut a: App, target: str, label: str, file: Option<u64>, want: Option<Want>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if a.player().len() > 0 { return false }
+    a.download(Pending { label: label.clone(), target: target.clone(), file, want }, std.path.join(a.downloads_dir(), safe_dir_name(label)))
+    a.status = "no player found, downloading $label (install mpv or vlc to stream)"
+    true
+}
+
+pub fn App.play_target(mut a: App, target: str, label: str, file: Option<u64>) needs { std.sys.Fs, std.sys.Clock } {
+    if target.len() == 0 { a.status = "✗ no magnet or link for this one"; return }
+    let direct = target.starts_with("http") && is_video(target.split("?")[0].clone())
+    if !direct && a.keep_instead(target, label, file, .None) { return }
+    a.record(label, target, "")
+    if !direct { a.start(label, .Torrent { target: target.clone(), file, want: .None }, .None, .None) }
+    else { a.start(label, .Url { url: target.clone(), headers: [] }, .None, .None) }
+}
+
+priv fn App.play_found(mut a: App, t: Title, season: u64, episode: u64, s: Stream, label: str, seasons: Vec<Season>) needs { std.sys.Fs, std.sys.Clock } {
+    if s.is_torrent() && a.keep_instead(s.target(), label, s.file_idx, s.want) { return }
+    // A pack plays from its first episode.
+    let first = if t.is_series() && episode == 0 { 1 } else { episode }
+    let subs = SubsFor { addons: a.addons.clone(), title: t.clone(), season, episode: first, release: s.release.clone(), lang: a.config.subtitle_lang.clone() }
+    let next: Option<NextUp> = if a.config.autoplay_next && t.is_series() && episode > 0 {
+        match next_episode(seasons, season, episode, today()) {
+            .Some(ep) => .Some(NextUp { title: t.clone(), episode: ep, seasons: seasons.clone(), hash: s.info_hash.clone(), quality: s.quality.clone() })
+            .None => .None
+        }
+    } else { .None }
+    let source: Source = if s.is_torrent() { .Torrent { target: s.target(), file: s.file_idx, want: s.want } } else { .Url { url: s.url.clone(), headers: s.headers.clone() } }
+    a.record(label, s.target(), "")
+    a.start(label, source, .Some(subs), next)
+}
+
+pub fn App.play_stream(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(o) = a.open.clone() else { return }
+    let .Some(s) = o.stream() else { return }
+    let (season, episode) = o.picked ?? (0, 0)
+    a.play_found(o.title, season, episode, s, o.label(), o.seasons())
+}
+
+/// Start looking for the next episode's streams; it plays when they are in.
+pub fn App.follow(mut a: App) {
+    let .Some((n, _)) = a.up_next.clone() else { return }
+    let seq = a.next_seq()
+    a.up_next = .None
+    a.following = .Some((n.clone(), seq))
+    a.status = "finding ${n.episode.label(n.title.name)}…"
+    a.jobs.push(.Streams { seq, title: n.title.clone(), season: n.episode.season, episode: n.episode.number, addons: a.addons.clone(), seasons: n.seasons.clone() })
+}
+
+// Downloading
+
+pub fn App.download(mut a: App, p: Pending, dest: str) needs { std.sys.Fs, std.sys.Clock } {
+    if p.target.len() == 0 {
+        a.awaiting = .Some((p.label.clone(), dest.clone()))
+        a.status = "${p.label}: finding a stream…"
+        a.take_awaited()
+        return
+    }
+    a.record(p.label, p.target, dest)
+    a.status = "adding ${p.label}…"
+    a.jobs.push(.Download { target: p.target.clone(), label: p.label.clone(), dest: dest.clone(), file: p.file, want: p.want })
+}
+
+/// Start a film's download once its streams are in.
+pub fn App.take_awaited(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some((label, dest)) = a.awaiting.clone() else { return }
+    let .Some(o) = a.open.clone() else { a.awaiting = .None; return }
+    if o.more { return }
+    a.awaiting = .None
+    if o.streams is .Ready(v) {
+        for s in v {
+            if s.is_torrent() { a.download(Pending { label: label.clone(), target: s.target(), file: s.file_idx, want: s.want }, dest); return }
+        }
+    }
+    a.status = "✗ no torrent stream for $label, try t"
+}
+
+/// What `d` and `D` act on here.
+pub fn App.pick_download(mut a: App) -> Option<Pending> {
+    match a.screen {
+        .Results => {
+            let hit: Option<Hit> = match a.preview { .Some(p) => .Some(p.hit.clone()), .None => a.picked_hit() }
+            a.preview = .None
+            let .Some(h) = hit else { return .None }
+            if h.target().len() == 0 { a.status = "✗ no magnet or link for this one"; return .None }
+            .Some(Pending { label: h.title.clone(), target: h.target(), note: "${human_bytes(h.size)} · ${h.seeders} seeding" })
+        }
+        .Title => {
+            let .Some(o) = a.open.clone() else { return .None }
+            if !o.on_streams { return .None }
+            let .Some(s) = o.stream() else { return .None }
+            if !s.is_torrent() { a.status = "✗ only torrent streams can be downloaded"; return .None }
+            // A season pack is wanted whole.
+            let whole = o.title.is_series() && (o.picked ?? (0, 0)).1 == 0
+            .Some(Pending { label: o.label(), target: s.target(), note: stream_note(s), file: if whole { .None } else { s.file_idx }, want: if whole { .None } else { s.want } })
+        }
+        .History => if a.history_cursor < a.history.len() {
+            let e = a.history[a.history_cursor].clone()
+            .Some(Pending { label: e.title.clone(), target: e.target.clone() })
+        } else { .None }
+        .Home | .Discover => {
+            let .Some(t) = a.picked_title() else { return .None }
+            if t.is_series() { a.status = "open the series and pick an episode to download"; return .None }
+            a.open_title(t)
+            if a.screen != Screen.Title { return .None }
+            .Some(Pending { label: t.label() })
+        }
+        _ => .None
+    }
+}
+
+/// `d` downloads to the usual folder, `D` asks which.
+pub fn App.want_download(mut a: App, ask: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(p) = a.pick_download() else { return }
+    if !ask { a.download(p, std.path.join(a.downloads_dir(), safe_dir_name(p.label))); return }
+    a.pending = .Some(p)
+    let recents: Vec<str> = []
+    for r in a.config.recent_dests { let full = a.dirs.expand(r); if exists(full) { recents.push(full) } }
+    let from = a.downloads_dir()
+    try { std.sys.Fs.make_dir_all(from)? } catch { _ => () }
+    a.picker = .Some(Picker.open(from, recents))
+    a.back = a.screen
+    a.screen = .Folder
+}
+
+pub fn App.take_folder(mut a: App, folder: str) needs { std.sys.Fs, std.sys.Clock } {
+    a.picker = .None
+    a.screen = a.back
+    a.config.remember_dest(a.dirs.tilde(folder))
+    a.config.save(a.dirs)
+    let .Some(p) = a.pending.clone() else { return }
+    a.pending = .None
+    a.download(p, std.path.join(folder, safe_dir_name(p.label)))
+}
+
+pub fn App.ask_input(mut a: App, what: InputFor, text: str) {
+    if a.screen != Screen.Input { a.back = a.screen }
+    a.input_for = what
+    a.input = text.clone()
+    a.screen = .Input
+}
+
+pub fn App.submit_input(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
+    let text = a.input.trim()
+    a.input = ""
+    a.screen = a.back
+    match a.input_for {
+        .Torrent => if text.len() > 0 {
+            let whole = a.dirs.expand(text)
+            a.play_target(whole, target_label(whole), .None)
+        }
+        .Playlist => if text.len() > 0 {
+            if !(a.config.tv_playlists.any { p => p == text }) { a.config.tv_playlists.push(text) }
+            a.config.save(a.dirs)
+            a.load_tv()
+        }
+        .Addon => if text.len() > 0 { a.status = "installing…"; a.jobs.push(.Install { url: text }) }
+        .DownloadDir => {
+            a.config.download_dir = text
+            a.config.save(a.dirs)
+            a.status = "downloads go to ${a.dirs.tilde(a.downloads_dir())}"
+        }
+        .DownloadTo => {
+            let .Some(p) = a.pending.clone() else { return }
+            a.pending = .None
+            a.download(p, if text.len() > 0 { a.dirs.expand(text) } else { std.path.join(a.downloads_dir(), safe_dir_name(p.label)) })
+        }
+    }
+}
+
+/// A short name for something added by hand: a magnet's own name when it has one.
+pub fn target_label(target: str) -> str {
+    if target.starts_with("magnet:") {
+        if find_in(target, "dn=") is .Some(at) {
+            let name = urldecode(target[at + 3..].clone().split("&")[0].clone())
+            if name.len() > 0 { return name }
+        }
+        return first_chars(target, 60)
+    }
+    leaf(target)
+}
+
+// Torrent search
+
+pub fn App.shown_hits(a: App) -> Vec<Hit> {
+    let out = a.hits.clone()
+    let needle = std.text.lower(a.hits_filter)
+    if needle.len() > 0 { out.retain { h => has(std.text.lower(h.title), needle) } }
+    match a.hits_sort {
+        .Seeders => sort_hits(mut out)
+        .Name => out.sort_by { x, y => std.Ord.cmp(std.text.lower(x.title), std.text.lower(y.title)) }
+        .Size => out.sort_by { x, y => std.Ord.cmp(y.size, x.size) }
+    }
+    out
+}
+
+pub fn App.picked_hit(a: App) -> Option<Hit> {
+    let v = a.shown_hits()
+    if a.hits_cursor < v.len() { .Some(v[a.hits_cursor].clone()) } else { .None }
+}
+
+/// A preview's files in the order shown, each with its index in the torrent.
+pub fn Preview.sorted(p: Preview) -> Vec<(u64, TorrentFile)> {
+    let out: Vec<(u64, TorrentFile)> = []
+    if p.files is .Ready(files) { for i in 0..files.len() { out.push((i, files[i].clone())) } }
+    if p.by_size { out.sort_by { x, y => std.Ord.cmp(y.1.length, x.1.length) } }
+    else { out.sort_by { x, y => std.Ord.cmp(std.text.lower(x.1.name), std.text.lower(y.1.name)) } }
+    out
+}
+
+pub fn App.open_preview(mut a: App) {
+    let .Some(h) = a.picked_hit() else { return }
+    if h.target().len() == 0 { a.status = "✗ no magnet or link for this one"; return }
+    let seq = a.next_seq()
+    a.jobs.push(.Peek { seq, target: h.target() })
+    a.preview = .Some(Preview { hit: h, seq })
+}
+
+// Downloads
+
+pub fn App.unfinished(a: App) -> u64 {
+    let n: u64 = 0
+    for t in a.torrents {
+        if t.is_going() && !is_temp_folder(a.dirs, t.folder) { n += 1 }
+    }
+    n
+}
+
+/// The terminal is gone: leave, keeping what is still downloading going.
+pub fn App.hang_up(mut a: App) { a.keep_downloading = a.unfinished() > 0; a.quit = true }
+
+pub fn App.ask_quit(mut a: App) {
+    if a.unfinished() == 0 { a.quit = true; return }
+    if a.screen != Screen.Quit { a.back = a.screen }
+    a.screen = .Quit
+}
+
+pub fn App.picked_torrent(a: App) -> Option<Torrent> {
+    if a.torrent_cursor < a.torrents.len() { .Some(a.torrents[a.torrent_cursor].clone()) } else { .None }
+}
+
+/// The download whose files are open.
+pub fn App.files_torrent(a: App) -> Option<Torrent> {
+    for t in a.torrents { if t.id == a.files_of { return .Some(t.clone()) } }
+    .None
+}
+
+// Links
+
+pub fn App.show_links(mut a: App) {
+    let links: Option<Links> = match a.screen {
+        .Results => {
+            let hit: Option<Hit> = match a.preview { .Some(p) => .Some(p.hit.clone()), .None => a.picked_hit() }
+            let .Some(h) = hit else { return }
+            let items: Vec<(LinkKind, str)> = []
+            if h.magnet.len() > 0 { items.push((.Magnet, h.magnet.clone())) }
+            if h.link.len() > 0 { items.push((url_kind(h.link), h.link.clone())) }
+            .Some(Links { title: h.title.clone(), items })
+        }
+        .Title => {
+            let .Some(o) = a.open else { return }
+            let .Some(s) = o.stream() else { return }
+            if !o.on_streams { return }
+            .Some(Links { title: s.release.clone(), items: [(if s.is_torrent() { LinkKind.Magnet } else { LinkKind.Stream }, s.target())] })
+        }
+        .Torrents => {
+            let .Some(t) = a.picked_torrent() else { return }
+            // The one it was added with carries the trackers that found its peers.
+            let magnet = build_magnet(t.info_hash, t.name)
+            for e in a.history { if info_hash_of(e.target) == Option.Some(std.text.lower(t.info_hash)) { magnet = e.target.clone(); break } }
+            .Some(Links { title: t.name.clone(), items: [(.Magnet, magnet)] })
+        }
+        .History => if a.history_cursor < a.history.len() {
+            let e = a.history[a.history_cursor].clone()
+            .Some(Links { title: e.title.clone(), items: [(target_kind(e.target), e.target.clone())] })
+        } else { .None }
+        _ => .None
+    }
+    if links is .Some(l) {
+        if l.items.is_empty() { a.status = "✗ no magnet or link for this one" } else { a.links = .Some(l.clone()) }
+    }
+}
+
+/// The key that copies a kind of link in the popup.
+pub fn LinkKind.key(k: LinkKind) -> u32 {
+    match k { .Magnet => 'm', .Torrent => 't', .Page => 'p', .Stream => 's', .File => 'f' }
+}
+
+// Live TV and addons
+
+pub fn App.load_tv(mut a: App) {
+    let seq = a.next_seq()
+    a.tv_seq = seq
+    a.tv_cursor = 0
+    a.tv_errors = []
+    if a.config.tv_playlists.is_empty() { a.channels = .Ready([]); return }
+    a.channels = .Loading
+    a.jobs.push(.Tv { seq, sources: a.config.tv_playlists.clone() })
+}
+
+pub fn App.picked_channel(a: App) -> Option<TvChannel> {
+    let .Ready(list) = a.channels else { return .None }
+    let shown = filter_channels(list, a.tv_filter)
+    if a.tv_cursor < shown.len() { .Some(list[shown[a.tv_cursor]].clone()) } else { .None }
+}
+
+pub const SETTINGS: u64 = 6
+
+pub fn App.setting_rows(a: App) -> Vec<(str, str)> {
+    let player = if a.env_player.len() > 0 { "${a.env_player}  (set by TORFLIX_PLAYER)" }
+        else if a.config.player.len() > 0 { a.config.player.clone() }
+        else { "auto, ${if a.detected.len() > 0 { a.detected.clone() } else { "none found" }}" }
+    let lang = a.config.subtitle_lang.clone()
+    let on = a.addons.count { x => x.enabled }
+    [
+        ("search box", if a.config.search_catalog { "titles (Stremio catalog)" } else { "torrents" })
+        ("player", player)
+        ("subtitles", if lang == "off" { "off" } else { "${subtitle_lang_label(lang)} ($lang)" })
+        ("play next episode", if a.config.autoplay_next { "on" } else { "off" })
+        ("download folder", a.dirs.tilde(a.downloads_dir()))
+        ("addons", "${a.addons.len()} installed, $on enabled")
+    ]
+}
+
+/// The one after `at` in a ring of `n`, or the one before.
+priv fn around(at: u64, forward: bool, n: u64) -> u64 { if forward { (at + 1) % n } else { (at + n - 1) % n } }
+
+pub fn App.change_setting(mut a: App, forward: bool) needs { std.sys.Fs } {
+    match a.setting_cursor {
+        0 => a.config.search_catalog = !a.config.search_catalog
+        1 => {
+            let options: Vec<str> = ["", "mpv", "vlc"]
+            let at = options.find_index({ o => o == a.config.player }) ?? 0
+            a.config.player = options[around(at, forward, 3)].clone()
+        }
+        2 => {
+            let at: u64 = 0
+            for i in 0..SUBTITLE_LANGS.len() { if SUBTITLE_LANGS[i].0 == a.config.subtitle_lang { at = i } }
+            a.config.subtitle_lang = SUBTITLE_LANGS[around(at, forward, SUBTITLE_LANGS.len())].0.clone()
+        }
+        3 => a.config.autoplay_next = !a.config.autoplay_next
+        4 => { a.ask_input(.DownloadDir, a.config.download_dir.clone()); return }
+        _ => { a.screen = .Addons; return }
+    }
+    a.config.save(a.dirs)
+}
+
+pub fn App.run_command(mut a: App, input: str) needs { std.sys.Fs, std.sys.Clock } {
+    a.query = ""
+    a.typing = false
+    let .Some(c) = parse_command(input) else { a.status = "✗ unknown command '$input', type / to see them"; return }
+    match c {
+        .Browse => a.open_browse(0)
+        .Favorites => a.open_favorites()
+        .History => a.open_history()
+        .Downloads => a.screen = .Torrents
+        .Tidy => { a.status = "tidying…"; a.jobs.push(.Tidy { root: a.downloads_dir() }) }
+        .Watchlist => {
+            let w = std.text.split_whitespace(input)
+            if w.len() < 2 {
+                let who = a.config.letterboxd_user.clone()
+                a.status = if who.len() > 0 { "watchlist: $who, /letterboxd <username> changes it, /sync refreshes" } else { "/letterboxd <username> shows a public Letterboxd watchlist" }
+                return
+            }
+            let user = w[1].clone()
+            if after_prefix(user, "@") is .Some(u) { user = u }
+            a.config.letterboxd_user = user.clone()
+            a.config.save(a.dirs)
+            a.load_home(BROWSE.len(), true)
+            a.status = "watchlist: $user, tab reaches it"
+            a.typing = false
+        }
+        .Sync => if a.config.letterboxd_user.len() == 0 { a.status = "no watchlist set, try /letterboxd <username>" } else {
+            a.status = "fetching your watchlist…"
+            a.load_home(BROWSE.len(), true)
+            a.typing = false
+        }
+        .Tv => { a.screen = .Tv; a.tv_manage = false; if a.channels is .Idle { a.load_tv() } }
+        .Addons => a.screen = .Addons
+        .Settings => a.screen = .Settings
+        .Help => a.help = true
+        .Quit => a.ask_quit()
+    }
+}
+
+pub fn App.open_history(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
+    a.history = load_history(a.dirs)
+    a.history_cursor = step(a.history_cursor, 0, a.history.len())
+    a.screen = .History
+    a.status = ""
+}
+
+// Replies
+
+pub fn App.receive(mut a: App, move msg: Msg) needs { std.sys.Fs, std.sys.Clock } {
+    match msg {
+        .Tick(ns) => {
+            a.now = ns
+            // No answer: a terminal without pictures, or one that won't say.
+            if a.gfx == Gfx.Asking { if a.asked_at == 0 { a.asked_at = ns } else if ns > a.asked_at + 2_000_000_000 { a.gfx = .Blocks } }
+            if a.up_next is .Some((_, at)) { if ns >= at { a.follow() } }
+        }
+        .Status(s) => a.status = s.clone()
+        .Engine(up) => a.engine_up = up
+        .Poster { key, art } => a.arts.insert(key.clone(), Art { cells: art.cells.clone(), code: art.code.clone() })
+        .Nudge => a.nudged = false
+        .Later(job) => if a.playing.is_none() { a.jobs.push(job.clone()) } else { a.later.push(job.clone()) }
+        .Torrents(list) => {
+            let id: Option<u64> = match a.picked_torrent() { .Some(t) => .Some(t.id), .None => .None }
+            let rows: Vec<Torrent> = list.clone()
+            // Streams aren't downloads: they go when the player closes.
+            rows.retain { t => !is_temp_folder(a.dirs, t.folder) }
+            rows.sort_by { x, y => std.Ord.cmp(x.group(), y.group()) }
+            if id is .Some(was) { if rows.find_index({ t => t.id == was }) is .Some(i) { a.torrent_cursor = i } }
+            a.torrent_cursor = step(a.torrent_cursor, 0, rows.len())
+            a.torrents = rows
+            if a.playing.clone() is .Some(p) {
+                for t in list { if p.torrent == Option.Some(t.id) { a.feed = "${t.peers} peer${if t.peers == 1 { "" } else { "s" }}, ${t.speed}" } }
+            }
+        }
+        .Titles { seq, list } => {
+            if a.home.seq == seq { a.home.state = list.clone(); a.home.cursor = 0 }
+            if a.found.seq == seq { a.found.state = list.clone(); a.found.cursor = 0 }
+        }
+        .Opened { seq, details } => if a.open.clone() is .Some(o) {
+            if o.seq == seq {
+                o.details = details.clone()
+                // Open on season 1 rather than the specials.
+                let seasons = o.seasons()
+                if seasons.find_index({ s => s.number > 0 && !s.episodes.is_empty() }) is .Some(i) { o.season_idx = i }
+                a.open = .Some(o)
+            }
+        }
+        .Streams { seq, streams, errors, done } => {
+            if a.open.clone() is .Some(o) {
+                if o.stream_seq == seq {
+                    if done || !streams.is_empty() { o.streams = .Ready(streams.clone()) }
+                    o.errors = errors.clone()
+                    o.more = !done
+                    a.open = .Some(o)
+                    a.take_awaited()
+                }
+            }
+            if a.following.clone() is .Some((n, want)) {
+                if want == seq && done {
+                    a.following = .None
+                    let name = n.episode.label(n.title.name)
+                    match pick_next_stream(streams, n.hash, n.quality) {
+                        .Some(s) => a.play_found(n.title, n.episode.season, n.episode.number, s, name, n.seasons)
+                        .None => a.status = "✗ no stream found for $name"
+                    }
+                }
+            }
+        }
+        .Hits { seq, hits, error } => if a.hits_seq == seq {
+            merge_hits(mut a.hits, move hits.clone())
+            if error.len() > 0 { a.hits_errors.push(error.clone()) }
+            if a.hits_left > 0 { a.hits_left -= 1 }
+        }
+        .Files { seq, files } => if a.preview.clone() is .Some(p) {
+            if p.seq == seq { p.files = files.clone(); a.preview = .Some(p) }
+        }
+        .Tv { seq, channels, errors } => if a.tv_seq == seq { a.channels = .Ready(channels.clone()); a.tv_errors = errors.clone() }
+        .Installed(addon) => {
+            match a.addons.find_index({ x => x.manifest_url == addon.manifest_url }) {
+                .Some(i) => a.addons[i] = addon.clone()
+                .None => a.addons.push(addon.clone())
+            }
+            save_addons(a.dirs, a.addons)
+            let what = addon.capabilities()
+            a.status = if what.len() > 0 { "✓ installed ${addon.name}: $what" } else { "installed ${addon.name}, but it offers nothing torflix uses" }
+        }
+        .Clip { text, what } => { a.clip = text.clone(); a.status = "✓ $what sent to your terminal to copy" }
+        .Saved(s) => {
+            for (id, score) in s.rated { a.scores.insert(id.clone(), score) }
+            for (id, scores) in s.tomatoes { a.tomatoes.insert(id.clone(), scores.clone()) }
+            // First in line: one lookup serves them all.
+            if !s.read.is_empty() { a.sides.push(.Tomatoes(s.read.clone())) }
+            for t in s.rate { a.sides.push(.Rate(t.clone())) }
+            keep_ranked(mut a.home, a.scores)
+            keep_ranked(mut a.found, a.scores)
+        }
+        .Rated { id, score } => {
+            // Below 0 the site failed: what was known stands.
+            a.scores.insert(id.clone(), if score < 0.0 { std.num.max(a.score(id), 0.0) } else { score })
+            keep_ranked(mut a.home, a.scores)
+            keep_ranked(mut a.found, a.scores)
+        }
+        .Tomatoes { id, scores } => if scores.at > 0 || !a.tomatoes.contains(id) { a.tomatoes.insert(id.clone(), scores.clone()) }
+        .Matched { id, title } => if title is .Some(t) {
+            if a.home.state.clone() is .Ready(items) {
+                if items.find_index({ x => x.id == id }) is .Some(i) { items[i] = t.clone(); a.home.state = .Ready(items) }
+            }
+        }
+        .Staged { gen, stage, torrent } => if a.playing.clone() is .Some(p) {
+            if p.gen == gen {
+                if p.stage != stage { p.stage = stage; p.since = a.now }
+                if torrent.is_some() { p.torrent = torrent }
+                a.playing = .Some(p)
+            }
+        }
+        .Heard { gen, player } => if a.playing.clone() is .Some(p) {
+            if p.gen == gen { p.player = player.clone(); a.playing = .Some(p) }
+        }
+        .Closed { gen, finished } => { a.jobs.append_move(a.later.clone()); a.later = []; if a.playing.clone() is .Some(p) {
+            if p.gen == gen {
+                a.playing = .None
+                if !a.status.starts_with("✗") { a.status = "" }
+                if finished { if a.queued.clone() is .Some(n) { a.up_next = .Some((n, a.now + 10_000_000_000)) } }
+                a.queued = .None
+            }
+        } }
+    }
+    a.want_scores()
+}
+
+priv fn stream_note(s: Stream) -> str {
+    let parts: Vec<str> = []
+    if s.quality.len() > 0 { parts.push(s.quality.clone()) }
+    if s.size > 0 { parts.push("${if s.size_estimated { "~" } else { "" }}${human_bytes(s.size)}") }
+    if s.seeders is .Some(n) { parts.push("$n seeding") }
+    join(parts, " · ")
+}
+
+/// Look for the open title's streams once more.
+pub fn App.retry_streams(mut a: App) {
+    let .Some(o) = a.open.clone() else { return }
+    let .Some((season, episode)) = o.picked else { return }
+    if !o.on_streams && o.title.is_series() { return }
+    o.picked = .None
+    a.open = .Some(o)
+    a.load_streams(season, episode)
+}

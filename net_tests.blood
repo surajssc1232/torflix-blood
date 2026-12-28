@@ -1,0 +1,54 @@
+namespace torflix
+
+const STATS: str = r#"{"state":"live","file_progress":[1652,2757272],"error":null,"progress_bytes":2817911,"total_bytes":129302391,"finished":false,"live":{"snapshot":{"peer_stats":{"queued":431,"live":15}},"download_speed":{"mbps":2.8124990463256836,"human_readable":"2.81 MiB/s"},"time_remaining":{"duration":{"secs":43},"human_readable":"43s"}}}"#
+
+test "rqbit replies read" {
+    let t = Torrent { id: 0, name: "x" }
+    read_details(mut t, parse_json(r#"{"id":0,"name":"Sintel","output_folder":"/tmp/tfblood-1","files":[{"name":"a.srt","length":1652,"included":true},{"name":"Sintel.mp4","length":129241752,"included":false}]}"#))
+    read_stats(mut t, parse_json(STATS))
+    assert t.name == "Sintel" && t.files.len() == 2 && !t.files[1].included && t.files[1].have == 2757272
+    assert t.speed == "2.81 MiB/s" && t.eta == "43s" && t.peers == 15 && t.group() == 0
+    assert (main_file(t.files, .None) ?? 9) == 1
+    assert (main_file(t.files, .Some(0)) ?? 9) == 0
+    assert (main_file(t.files, .Some(7)) ?? 9) == 1
+}
+
+test "the output folder is encoded" {
+    assert add_path("/home/u/Inception (2010)", .None) == "/torrents?overwrite=true&output_folder=%2Fhome%2Fu%2FInception%20%282010%29"
+    assert add_path("/x", .Some(3)).ends_with("&only_files=3")
+}
+
+test "only torflix's own temp folders count" {
+    let d = Dirs { tmp: "/tmp", ..Dirs.under("/h") }
+    assert is_temp_folder(d, "/tmp/tfblood-17")
+    assert !is_temp_folder(d, "/tmp/torflix-17")
+    assert !is_temp_folder(d, "/tmp/other")
+    assert !is_temp_folder(d, "/home/x/tfblood-stuff")
+    assert !is_temp_folder(d, "/tmp/tfblood-1/nested")
+}
+
+test "tidy gathers loose files and touches nothing else" {
+    provide { Native, std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("tfblood")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        for f in ["ep1.bin", "Season 1/ep2.bin", "someone-elses.bin", "escape.bin"] { assert put_text(std.path.join(root, f), "x") }
+        let files: Vec<TorrentFile> = [TorrentFile { name: "ep1.bin", length: 1 }, TorrentFile { name: "Season 1/ep2.bin", length: 1 }, TorrentFile { name: "../escape.bin", length: 1 }]
+        let dest = std.path.join(root, "The Show S01")
+        assert move_into_folder(root, dest, files)? == 2
+        assert exists(std.path.join(dest, "ep1.bin")) && exists(std.path.join(dest, "Season 1/ep2.bin"))
+        assert exists(std.path.join(root, "someone-elses.bin")) && exists(std.path.join(root, "escape.bin"))
+    }
+}
+
+test "hosts" {
+    assert host_of("https://v3-cinemeta.strem.io/manifest.json") == "v3-cinemeta.strem.io"
+    assert host_of(DEFAULT_API) == "127.0.0.1:3031"
+    assert body_text(std.bytes.of_str("plain")) == "plain"
+}
+
+test "each engine has its own peer port" {
+    assert peer_port("http://127.0.0.1:3031") == 41030
+    assert peer_port("http://127.0.0.1:3041") == 41040
+    assert peer_port("http://localhost") == 41030
+}

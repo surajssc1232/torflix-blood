@@ -1,0 +1,543 @@
+/// Torrent search results: what each site's reply looks like, and matching
+/// results to a title. `net.blood` does the fetching.
+namespace torflix
+
+pub struct Hit {
+    pub title: str
+    pub size: u64 = 0
+    pub seeders: u64 = 0
+    pub leechers: u64 = 0
+    pub magnet: str = ""
+    pub link: str = ""
+    pub indexer: str = ""
+}
+
+/// The magnet, or else the link; "" when there's nothing to add.
+pub fn Hit.target(h: Hit) -> str { if h.magnet.len() > 0 { h.magnet.clone() } else { h.link.clone() } }
+
+/// The text between the first `start` and the next `end`.
+pub fn between(s: str, start: str, end: str) -> Option<str> {
+    let .Some(i) = find_in(s, start) else { return .None }
+    let rest = s[i + start.len()..].clone()
+    let .Some(j) = find_in(rest, end) else { return .None }
+    .Some(rest[..j].clone())
+}
+
+pub fn sort_hits(mut hits: Vec<Hit>) { hits.sort_by { a, b => std.Ord.cmp(b.seeders, a.seeders) } }
+
+/// Fold one site's results into the rest: best seeded first, a title once.
+pub fn merge_hits(mut all: Vec<Hit>, move more: Vec<Hit>) {
+    all.append_move(move more)
+    sort_hits(mut all)
+    let seen: Set<str> = Set.new()
+    all.retain { h => seen.insert(std.text.lower(h.title)) }
+}
+
+priv fn magnet_only(s: str) -> str { if s.starts_with("magnet:") { s.clone() } else { "" } }
+
+pub fn parse_apibay(v: std.json.Value) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    for i in 0..v.len() {
+        let .Some(x) = v.at_view(i) else { break }
+        let name = jtext(x, "name")
+        let hash = jtext(x, "info_hash")
+        if name.len() == 0 || hash.len() == 0 || hash.starts_with("00000000000000000000") { continue }
+        out.push(Hit {
+            magnet: build_magnet(hash, name)
+            title: name
+            size: jnum(x, "size") ?? 0
+            seeders: jnum(x, "seeders") ?? 0
+            leechers: jnum(x, "leechers") ?? 0
+            indexer: "TPB"
+        })
+    }
+    out
+}
+
+pub fn parse_knaben(v: std.json.Value) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let .Some(list) = v.get_view("hits") else { return out }
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { break }
+        let name = jtext(x, "title")
+        let hash = jtext(x, "hash")
+        if name.len() == 0 || hash.len() == 0 { continue }
+        let magnet = magnet_only(jtext(x, "magnetUrl"))
+        if magnet.len() == 0 { magnet = build_magnet(hash, name) }
+        out.push(Hit {
+            title: name
+            magnet: magnet
+            size: jnum(x, "bytes") ?? 0
+            seeders: jnum(x, "seeders") ?? 0
+            leechers: jnum(x, "peers") ?? 0
+            indexer: "Knaben"
+        })
+    }
+    out
+}
+
+pub fn parse_torrents_csv(v: std.json.Value) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let .Some(list) = v.get_view("torrents") else { return out }
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { break }
+        let name = jtext(x, "name")
+        let hash = jtext(x, "infohash")
+        if name.len() == 0 || hash.len() == 0 { continue }
+        out.push(Hit {
+            magnet: build_magnet(hash, name)
+            title: name
+            size: jnum(x, "size_bytes") ?? 0
+            seeders: jnum(x, "seeders") ?? 0
+            leechers: jnum(x, "leechers") ?? 0
+            indexer: "TorrentsCSV"
+        })
+    }
+    out
+}
+
+priv fn num_between(s: str, start: str, end: str) -> u64 { to_u64((between(s, start, end) ?? "").trim()) ?? 0 }
+
+pub fn parse_nyaa(xml: str) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let items = xml.split("<item>")
+    for i in 1..items.len() {
+        let item = items[i]
+        let title = between(item, "<title><![CDATA[", "]]>") ?? (between(item, "<title>", "</title>") ?? "")
+        if title.len() == 0 { continue }
+        let name = unescape_html(title)
+        let hash = between(item, "<nyaa:infoHash>", "</nyaa:infoHash>") ?? ""
+        let link = between(item, "<link>", "</link>") ?? ""
+        if hash.len() == 0 && link.len() == 0 { continue }
+        out.push(Hit {
+            magnet: if hash.len() > 0 { build_magnet(hash, name) } else { "" }
+            link: link
+            title: name
+            size: parse_size(between(item, "<nyaa:size>", "</nyaa:size>") ?? "") ?? 0
+            seeders: num_between(item, "<nyaa:seeders>", "</nyaa:seeders>")
+            leechers: num_between(item, "<nyaa:leechers>", "</nyaa:leechers>")
+            indexer: "Nyaa"
+        })
+    }
+    out
+}
+
+pub fn parse_torrentgalaxy(html: str) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let rows = html.split("tgxtablerow")
+    for i in 1..rows.len() {
+        let row = rows[i]
+        let low = std.text.lower(row)
+        if has(low, "/cat/xxx") || has(low, ">xxx<") || has(low, "adult") { continue }
+        let .Some(magnet) = between(row, "href=\"magnet:", "\"") else { continue }
+        let title = between(row, "title=\"", "\"") ?? "unknown"
+        out.push(Hit {
+            title: unescape_html(title)
+            magnet: "magnet:${unescape_html(magnet)}"
+            size: parse_size(between(row, "badge-secondary txlight\">", "<") ?? "") ?? 0
+            seeders: num_between(row, "<font color=\"green\"><b>", "<")
+            leechers: num_between(row, "<font color=\"#ff0000\"><b>", "<")
+            indexer: "TorrentGalaxy"
+        })
+    }
+    out
+}
+
+/// A 1337x listing gives only links; each magnet is on its own page.
+pub fn parse_1337x(html: str) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let parts = html.split("/torrent/")
+    for i in 1..parts.len() {
+        let chunk = parts[i]
+        let id = chunk.split("/")[0]
+        if !all_digits(id) { continue }
+        let title = between(chunk, "\">", "</a>") ?? ""
+        if title.len() == 0 || title.starts_with("<") { continue }
+        let name = unescape_html(title)
+        out.push(Hit {
+            link: "https://1337x.to/torrent/$id/${urlencode(name)}/"
+            title: name
+            size: parse_size(between(chunk, "coll-4 size mob-uploader\">", "<") ?? "") ?? 0
+            seeders: num_between(chunk, "seeds\">", "<")
+            leechers: num_between(chunk, "leeches\">", "<")
+            indexer: "1337x"
+        })
+    }
+    sort_hits(mut out)
+    out
+}
+
+pub fn parse_prowlarr(v: std.json.Value) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    for i in 0..v.len() {
+        let .Some(x) = v.at_view(i) else { break }
+        let magnet = magnet_only(jtext(x, "magnetUrl"))
+        if magnet.len() == 0 { magnet = magnet_only(jtext(x, "guid")) }
+        out.push(Hit {
+            title: jtext(x, "title")
+            magnet: magnet
+            link: jtext(x, "downloadUrl")
+            size: jnum(x, "size") ?? 0
+            seeders: jnum(x, "seeders") ?? 0
+            leechers: jnum(x, "leechers") ?? 0
+            indexer: jtext(x, "indexer")
+        })
+    }
+    sort_hits(mut out)
+    out
+}
+
+pub fn parse_jackett(v: std.json.Value) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let .Some(list) = v.get_view("Results") else { return out }
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { break }
+        out.push(Hit {
+            title: jtext(x, "Title")
+            magnet: magnet_only(jtext(x, "MagnetUri"))
+            link: jtext(x, "Link")
+            size: jnum(x, "Size") ?? 0
+            seeders: jnum(x, "Seeders") ?? 0
+            leechers: jnum(x, "Peers") ?? 0
+            indexer: jtext(x, "Tracker")
+        })
+    }
+    sort_hits(mut out)
+    out
+}
+
+// Matching results to a title
+
+/// What to ask torrent sites for: "The Office S01E03", "The Office S02",
+/// "Inception 2010".
+pub fn indexer_query(t: Title, season: u64, episode: u64) -> str {
+    if season > 0 && episode > 0 { return "${t.name} S${pad2(season)}E${pad2(episode)}" }
+    if season > 0 { return "${t.name} S${pad2(season)}" }
+    if t.year().len() == 0 { t.name.clone() } else { "${t.name} ${t.year()}" }
+}
+
+/// A release name without what sites and groups put before the title:
+/// "[ToonsHub] False Memory S01E02", "www.site.org - The Bear S01E01".
+pub fn bare_release(release: str) -> str {
+    let s = release.trim().clone()
+    for (open, close) in [("【", "】"), ("[", "]"), ("【", "】")] {
+        while s.starts_with(open) {
+            let .Some(end) = find_in(s, close) else { break }
+            let rest = s[end + close.len()..].trim().clone()
+            // All of it in brackets: that is the name.
+            if rest.len() == 0 { break }
+            s = rest
+        }
+    }
+    if std.text.lower(s).starts_with("www.") {
+        if find_in(s, " - ") is .Some(at) { s = s[at + 3..].trim().clone() }
+        else if find_in(s, " ") is .Some(at) { s = s[at + 1..].trim().clone() }
+    }
+    s
+}
+
+/// A name as words to compare: no case, accents or apostrophes, and "&" is "and".
+priv fn name_words(s: str) -> Vec<str> {
+    let t = fold_accents(std.text.lower(s))
+    for q in ["'", "’", "`"] { t = std.text.replace(t, q, "") }
+    let out = words(t)
+    out.retain { w => w != "and" }
+    out
+}
+
+/// Fansubs number episodes "Title - 07" and leave the season out.
+pub fn dash_episode(release: str) -> Option<u64> {
+    let s = bare_release(release)
+    let .Some(at) = find_in(s, " - ") else { return .None }
+    let rest = s[at + 3..].clone()
+    let n: u64 = 0
+    while n < rest.len() && is_digit(rest.byte(n)) { n += 1 }
+    if n < 2 || n > 3 { return .None }
+    if n < rest.len() && rest.byte(n) != ' ' && rest.byte(n) != 'v' && rest.byte(n) != '[' && rest.byte(n) != '(' && rest.byte(n) != '.' { return .None }
+    to_u64(rest[..n].clone())
+}
+
+/// Does this release belong to the title? The name must come first, and what
+/// follows must be a year within one of the title's, or for a show a country
+/// tag, a season or an episode: "The Office Movers S01E03" isn't The Office.
+pub fn title_matches(release: str, name: str, years: str, series: bool) -> bool {
+    let want = name_words(name)
+    let got = name_words(bare_release(release))
+    if want.is_empty() || got.len() <= want.len() { return false }
+    for i in 0..want.len() {
+        if got[i] != want[i] { return false }
+    }
+    let year = to_u64(extract_year(years)) ?? 0
+    let i = want.len()
+    if near_year(got[i], year) {
+        if !series { return true }
+        i += 1
+    } else if !series {
+        return false
+    } else if got[i] == "us" || got[i] == "uk" || got[i] == "au" || got[i] == "nz" {
+        i += 1
+    }
+    if i >= got.len() { return false }
+    let w = got[i]
+    if w == "season" || w == "seasons" || w == "complete" { return true }
+    if dash_episode(release) is .Some(n) { if (to_u64(w) ?? 0) == n && n > 0 { return true } }
+    if w == "the" && i + 1 < got.len() && got[i + 1] == "complete" { return true }
+    (w.starts_with("s") && w.len() > 1 && is_digit(w.byte(1))) || (is_digit(w.byte(0)) && has(w, "x"))
+}
+
+priv fn near_year(w: str, year: u64) -> bool {
+    if w.len() != 4 || year == 0 { return false }
+    let .Some(n) = to_u64(w) else { return false }
+    n + 1 >= year && n <= year + 1
+}
+
+/// Torrent-site results as streams of a title: `episode` 0 with a season asks
+/// for packs holding it.
+pub fn streams_from_hits(hits: Vec<Hit>, t: Title, season: u64, episode: u64) -> Vec<Stream> {
+    let out: Vec<Stream> = []
+    for h in hits {
+        let .Some(hash) = info_hash_of(h.magnet) else { continue }
+        if !title_matches(h.title, t.name, t.years, season > 0) { continue }
+        if season > 0 && episode > 0 {
+            let named: Option<(u64, u64)> = match parse_season_episode(h.title) { .Some(p) => Option.Some(p), .None => match dash_episode(h.title) { .Some(n) => Option.Some((1u64, n)), .None => .None } }
+            let .Some(found) = named else { continue }
+            if found.0 != season || found.1 != episode { continue }
+        }
+        if season > 0 && episode == 0 && !is_season_pack(h.title, season) { continue }
+        out.push(Stream {
+            addon: "torrent search"
+            info_hash: hash
+            release: h.title.clone()
+            quality: parse_quality(h.title)
+            codec: parse_codec(h.title)
+            languages: parse_audio_tracks(h.title)
+            size: h.size
+            seeders: .Some(h.seeders)
+            origin: h.indexer.clone()
+        })
+    }
+    rank_streams(mut out)
+    out
+}
+
+/// Where an episode comes in the whole show, specials left out.
+pub fn absolute_number(seasons: Vec<Season>, season: u64, episode: u64) -> u64 {
+    let n = episode
+    for s in seasons { if s.number > 0 && s.number < season { n += s.episodes.len() } }
+    n
+}
+
+/// What a release name leads with is the show, and no other year's version of it.
+priv fn same_show(release: str, t: Title) -> bool {
+    let want = name_words(t.name)
+    let got = name_words(bare_release(release))
+    if want.is_empty() || got.len() <= want.len() { return false }
+    for i in 0..want.len() { if got[i] != want[i] { return false } }
+    let w = got[want.len()]
+    let n = to_u64(w) ?? 0
+    w.len() != 4 || n < 1900 || n > 2100 || near_year(w, to_u64(t.year()) ?? 0)
+}
+
+/// For an episode no release is named after: batches that hold it, or may, and
+/// single files numbered through the whole show, as long-running anime are.
+/// Its file is looked for by name once the torrent's files are known.
+pub fn batches_from_hits(hits: Vec<Hit>, t: Title, season: u64, episode: u64, seasons: Vec<Season>) -> Vec<Stream> {
+    let out: Vec<Stream> = []
+    if season == 0 || episode == 0 { return out }
+    let place = absolute_number(seasons, season, episode)
+    for h in hits {
+        let .Some(hash) = info_hash_of(h.magnet) else { continue }
+        if !same_show(h.title, t) || parse_season_episode(h.title).is_some() { continue }
+        let ws = words(std.text.lower(h.title))
+        // Films and comics are numbered too.
+        if (ws.any { w => w == "movie" || w == "movies" || w == "vol" || w == "comics" || w == "manga" || w == "mini" }) { continue }
+        let single = dash_episode(h.title) == Option.Some(place) && episode_range(h.title).is_none()
+        let want = Want { season, episode, number: place }
+        if !single {
+            let held = pack_seasons(h.title)
+            if held is .Some(list) {
+                if !is_season_pack(h.title, season) { continue }
+                if list.len() == 1 && list[0].0 == season && list[0].1 == season { want.number = episode }
+            } else if episode_range(h.title) is .Some(r) {
+                if place < r.0 || place > r.1 { continue }
+            } else if !(ws.any { w => w == "batch" || w == "episodes" }) { continue }
+        }
+        out.push(Stream {
+            addon: "torrent search"
+            info_hash: hash
+            want: if single { .None } else { .Some(want) }
+            release: h.title.clone()
+            quality: parse_quality(h.title)
+            codec: parse_codec(h.title)
+            languages: parse_audio_tracks(h.title)
+            size: h.size
+            seeders: .Some(h.seeders)
+            origin: h.indexer.clone()
+        })
+    }
+    rank_streams(mut out)
+    out
+}
+
+// Letterboxd
+
+/// A film's score out of 5; `score` is 0 when nobody has rated it.
+@derive(std.Json)
+pub struct Rating {
+    pub score: f64 = 0.0
+    pub votes: u64 = 0
+    pub at: i64 = 0
+}
+
+priv fn number_text(s: str, key: str) -> str {
+    let .Some(at) = find_in(s, key) else { return "" }
+    let i = at + key.len()
+    while i < s.len() && s.byte(i) == ' ' { i += 1 }
+    let to = i
+    while to < s.len() && (is_digit(s.byte(to)) || s.byte(to) == '.') { to += 1 }
+    s[i..to].clone()
+}
+
+/// Lowercase letters without their accents.
+pub fn fold_accents(s: str) -> str {
+    let low = s.clone()
+    for (from, to) in [("á", "a"), ("à", "a"), ("â", "a"), ("ä", "a"), ("ã", "a"), ("å", "a"), ("é", "e"), ("è", "e"), ("ê", "e"), ("ë", "e"), ("í", "i"), ("ì", "i"), ("î", "i"), ("ï", "i"),
+        ("ó", "o"), ("ò", "o"), ("ô", "o"), ("ö", "o"), ("õ", "o"), ("ø", "o"), ("ú", "u"), ("ù", "u"), ("û", "u"), ("ü", "u"), ("ñ", "n"), ("ç", "c"), ("æ", "ae"), ("ß", "ss")] {
+        low = std.text.replace(low, from, to)
+    }
+    low
+}
+
+/// Where Letterboxd may keep a film: `/film/dune/`, or with the year when an
+/// older film has the plain name. Only the page itself says which film it is.
+pub fn film_slugs(name: str, year: str) -> Vec<str> {
+    let low = fold_accents(std.text.lower(name))
+    let out: Vec<u8> = []
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if is_alnum(b) { out.push(b) } else if b < 128 && b != 39 { out.push(32) }
+    }
+    let slug = std.text.replace(squeeze(std.text.from_utf8_lossy(out.view_of())), " ", "-")
+    if slug.len() == 0 { return [] }
+    if year.len() == 0 { [slug] } else { ["$slug-$year", slug] }
+}
+
+/// The rating in a film page's JSON-LD.
+pub fn parse_rating(html: str) -> Rating {
+    Rating { score: to_f64(number_text(html, "\"ratingValue\":")) ?? 0.0, votes: to_u64(number_text(html, "\"ratingCount\":")) ?? 0 }
+}
+
+/// How many pages a watchlist has, read off its paging links.
+pub fn watchlist_pages(html: str) -> u64 {
+    let best: u64 = 1
+    let parts = html.split("/watchlist/page/")
+    for i in 1..parts.len() {
+        let n = to_u64(parts[i].split("/")[0]) ?? 0
+        if n > best { best = n }
+    }
+    if best > 100 { 100 } else { best }
+}
+
+/// The films on one watchlist page. Each carries `data-item-name="Name (Year)"`
+/// just before its `data-item-slug`. They get an `lb:` id until matched.
+pub fn parse_watchlist(html: str) -> Vec<Title> {
+    let out: Vec<Title> = []
+    let parts = html.split("data-item-name=\"")
+    for i in 1..parts.len() {
+        let full = unescape_html(parts[i].split("\"")[0]).trim()
+        let slug = between(parts[i], "data-item-slug=\"", "\"") ?? ""
+        if slug.len() == 0 || full.len() == 0 { continue }
+        let year: str = ""
+        let name = full.clone()
+        if full.len() > 7 && full.ends_with(")") && full.is_char_boundary(full.len() - 7) && full[full.len() - 7..].starts_with(" (") {
+            let y = full[full.len() - 5..full.len() - 1].clone()
+            if all_digits(y) {
+                year = y
+                name = full[..full.len() - 7].clone()
+            }
+        }
+        let id = "lb:$slug"
+        if !(out.any { t => t.id == id }) { out.push(Title { id, name, years: year }) }
+    }
+    out
+}
+
+/// Which search result is the watchlist film: name and year, then a year
+/// either side, then the name, then the first.
+pub fn pick_match(results: Vec<Title>, name: str, year: str) -> Option<Title> {
+    let y = to_u64(year) ?? 0
+    for slack in 0..2u64 {
+        for t in results {
+            let got = to_u64(t.year()) ?? 0
+            if y > 0 && got > 0 && same(t.name, name) && got + slack >= y && got <= y + slack { return .Some(t.clone()) }
+        }
+    }
+    for t in results {
+        if same(t.name, name) { return .Some(t.clone()) }
+    }
+    if results.is_empty() { .None } else { .Some(results[0].clone()) }
+}
+
+// Links to copy
+
+@derive(Copy, Eq)
+pub enum LinkKind { Magnet, Torrent, Page, Stream, File }
+
+pub fn LinkKind.name(k: LinkKind) -> str {
+    match k { .Magnet => "magnet", .Torrent => ".torrent", .Page => "page", .Stream => "stream", .File => "file" }
+}
+
+/// A `.torrent` download, or a page to look at?
+pub fn url_kind(url: str) -> LinkKind {
+    let low = std.text.lower(url)
+    let path = low.split("?")[0]
+    if path.ends_with(".torrent") || has(low, "/download?") || has(path, "/dl/") { .Torrent } else { .Page }
+}
+
+pub fn target_kind(target: str) -> LinkKind {
+    if target.starts_with("magnet:") { return .Magnet }
+    if target.starts_with("http://") || target.starts_with("https://") { return url_kind(target) }
+    .File
+}
+
+// Rotten Tomatoes
+
+/// The pages in Wikidata's answer by IMDb id: "m/love_actually", "tv/the_bear".
+pub fn tomato_pages(json: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let id = ""
+    for part in std.text.replace(json, " ", "").split("\"value\":\"") {
+        let v = part.split("\"")[0].clone()
+        if v.starts_with("tt") { id = v }
+        else if (v.starts_with("m/") || v.starts_with("tv/")) && id.len() > 0 && !out.contains(id) { out.insert(id.clone(), v) }
+    }
+    out
+}
+
+pub fn tomato_guesses(t: Title) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in film_slugs(t.name, t.year()) { out.push("${if t.is_series() { "tv" } else { "m" }}/${std.text.replace(s, "-", "_")}") }
+    out
+}
+
+/// The year decides whether a page found by name is the right one; countries
+/// can be a year apart.
+pub fn tomato_year(html: str, year: str) -> bool {
+    let .Some(want) = to_u64(year) else { return false }
+    let got = to_u64(between(html, "\"dateCreated\":\"", "-") ?? "") ?? 0
+    got + 1 >= want && got <= want + 1
+}
+
+/// The critics' score in a page's JSON-LD, -1 before there is one.
+pub fn parse_tomatoes(html: str) -> i64 {
+    let .Some(at) = find_in(html, "\"aggregateRating\":") else { return -1 }
+    let n = to_u64(between(html[at..].clone(), "\"ratingValue\":\"", "\"") ?? "") ?? 101
+    if n > 100 { -1 } else { n.to_i64() }
+}
+
+/// The audience's score, which sits in the page's own data; -1 before there is one.
+pub fn parse_audience(html: str) -> i64 {
+    let part = between(html, "\"audienceScore\":{", "}") ?? ""
+    let n = to_u64(between(part, "\"scorePercent\":\"", "%") ?? "") ?? 101
+    if n > 100 { -1 } else { n.to_i64() }
+}

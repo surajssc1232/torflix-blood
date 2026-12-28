@@ -1,0 +1,203 @@
+namespace torflix
+
+priv fn names(cs: Vec<Command>) -> str {
+    let out: Vec<str> = []
+    for c in cs { out.push(c.name()) }
+    join(out, " ")
+}
+
+test "commands round-trip, with aliases and arguments" {
+    for c in COMMANDS { assert (parse_command(c.name()) ?? Command.Quit) == c }
+    assert (parse_command("/EXIT") ?? Command.Help) == Command.Quit
+    assert (parse_command("  /config  ") ?? Command.Help) == Command.Settings
+    assert (parse_command("/favourites now") ?? Command.Help) == Command.Favorites
+    assert parse_command("/nope").is_none()
+    assert parse_command("breaking bad").is_none()
+    assert parse_command("").is_none()
+}
+
+test "command suggestions and tab" {
+    assert suggest_commands("/").len() == 12
+    assert names(suggest_commands("/h")) == "/history /help"
+    assert names(suggest_commands("/TV")) == "/tv"
+    assert suggest_commands("/history extra").is_empty()
+    assert suggest_commands("dune").is_empty()
+    assert (complete_command("/tid") ?? "") == "/tidy"
+    assert (complete_command("/h") ?? "") == "/history"
+    assert (complete_command("/let") ?? "") == "/letterboxd "
+    assert complete_command("/nope").is_none()
+}
+
+priv fn entry(target: str, download: bool) -> Entry { Entry { title: target.clone(), target: target.clone(), download } }
+
+test "history: re-watching moves to the top, the list is capped" {
+    let list: Vec<Entry> = []
+    push_entry(mut list, entry("a", false))
+    push_entry(mut list, entry("b", false))
+    push_entry(mut list, entry("a", true))
+    push_entry(mut list, entry("a", false))
+    assert list.len() == 3
+    assert list[0].target == "a" && !list[0].download
+    assert list[2].target == "b"
+    for i in 0..250u64 { push_entry(mut list, entry("t$i", false)) }
+    assert list.len() == MAX_HISTORY
+    assert list[0].target == "t249"
+}
+
+test "history: times read naturally" {
+    let now: i64 = 1798156800
+    assert format_when(now - 5, now) == "just now"
+    assert format_when(now - 720, now) == "12m ago"
+    assert format_when(now - 10800, now) == "3h ago"
+    assert format_when(now - 172800, now) == "2d ago"
+    assert format_when(now - 864000, now) == "2026-12-15"
+    assert format_when(now + 50, now) == "just now"
+}
+
+test "favorites toggle, newest first" {
+    let list: Vec<Favorite> = []
+    assert toggle_favorite(mut list, Favorite { id: "tt1", kind: "movie", name: "One" })
+    assert toggle_favorite(mut list, Favorite { id: "tt2", kind: "movie", name: "Two" })
+    assert list[0].id == "tt2"
+    assert !toggle_favorite(mut list, Favorite { id: "tt1", kind: "movie", name: "One" })
+    assert list.len() == 1 && !is_favorite(list, "tt1")
+}
+
+test "the picker offers the folders used most recently first" {
+    let c = Config {}
+    for n in 0..7u64 { c.remember_dest("/tmp/d$n") }
+    assert join(c.recent_dests, " ") == "/tmp/d6 /tmp/d5 /tmp/d4 /tmp/d3 /tmp/d2"
+    c.remember_dest("/tmp/d3")
+    assert join(c.recent_dests, " ") == "/tmp/d3 /tmp/d6 /tmp/d5 /tmp/d4 /tmp/d2"
+    assert c.download_dir == "/tmp/d3"
+}
+
+test "tilde goes both ways" {
+    let d = Dirs.under("/home/me")
+    assert d.tilde("/home/me/Movies") == "~/Movies"
+    assert d.tilde("/home/meow") == "/home/meow"
+    assert d.tilde("/home/me") == "~"
+    assert d.expand(" ~/tv/list.m3u") == "/home/me/tv/list.m3u"
+    assert d.expand("/abs") == "/abs"
+}
+
+test "stores survive a round trip, and a broken file is set aside" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("tfblood")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = Dirs.under(t.path())
+        let c = Config.load(d)
+        assert c.subtitle_lang == "eng" && c.autoplay_next
+        c.subtitle_lang = "off"
+        c.recent_dests.push("/x")
+        c.save(d)
+        let again = Config.load(d)
+        assert again.subtitle_lang == "off" && again.recent_dests.len() == 1
+        let path = std.path.join(d.config, "config.json")
+        assert put_text(path, "{ nope")
+        assert Config.load(d).subtitle_lang == "eng"
+        assert !exists(path)
+        save_history(d, [entry("a", true)])
+        assert load_history(d)[0].download
+    }
+}
+
+priv fn goes_to(x: Picked) -> str { match x { .Folder(d) => d.clone(), .Typed => "typed", .Nothing => "" } }
+
+test "the picker walks a tree" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("tfblood")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.path().clone()
+        let d = Dirs.under("/nowhere")
+        for x in ["Movies/Kids", "Shows", ".hidden"] { std.sys.Fs.make_dir_all(std.path.join(root, x))? }
+        assert put_text(std.path.join(root, "notes.txt"), "not a folder")
+        let p = Picker.open(root, [root.clone(), "/used"])
+        let seen: Vec<str> = []
+        for r in p.rows { seen.push(p.label(r, d)) }
+        assert join(seen, "|") == "$root|/used|Another folder…|Type a path…"
+        assert goes_to(p.enter()) == root
+        p.selected = 3
+        assert goes_to(p.enter()) == "typed"
+        p.selected = 2
+        assert goes_to(p.enter()) == "" && p.browsing
+        seen = []
+        for r in p.rows { seen.push(p.label(r, d)) }
+        assert join(seen, "|") == "Download here|↑ Up a folder|Movies|Shows"
+        p.selected = 3
+        assert p.target() == std.path.join(root, "Shows")
+        assert goes_to(p.enter()) == "" && p.dir == std.path.join(root, "Shows")
+        p.up()
+        assert p.dir == root && p.selected == 3
+        p.selected = 0
+        assert goes_to(p.enter()) == root
+        p.go("/definitely/not/here")
+        assert p.rows.len() == 2
+        p.home()
+        assert !p.browsing && p.dir == root
+    }
+}
+
+test "info hashes and progress keys" {
+    let m = "magnet:?xt=urn:btih:F0FD1CAD0E24B69FF6AAADB9DF40C50286327188&dn=x&tr=udp://t"
+    assert (info_hash_of(m) ?? "") == "f0fd1cad0e24b69ff6aaadb9df40c50286327188"
+    assert info_hash_of("https://example.com/file.torrent").is_none()
+    assert torrent_key(m, 3) == "btih:f0fd1cad0e24b69ff6aaadb9df40c50286327188:3"
+    assert torrent_key("/tmp/a \"b\".torrent", 0) == "src:/tmp/a _b_.torrent:0"
+}
+
+priv fn pos(seconds: u64, duration: u64, completed: bool) -> Position { Position { key: "k", seconds, duration, completed } }
+
+test "resume thresholds" {
+    assert pos(10, 3000, false).resume_at() == 0
+    assert pos(600, 3000, false).resume_at() == 595
+    assert pos(2800, 3000, false).resume_at() == 0
+    assert pos(600, 3000, true).resume_at() == 0
+    assert pos(600, 0, false).resume_at() == 595
+    assert pos(600, 3000, false).percent() == 20
+    assert pos(600, 3000, false).remaining() == "40m left"
+    assert pos(0, 3900, false).remaining() == "1h 5m left"
+}
+
+test "positions: newer states win, seeds are left for mpv" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("tfblood")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d = Dirs.under(t.path())
+        let a = std.path.join(d.data, "playback/a.json")
+        let seed = std.path.join(d.data, "playback/b.json")
+        assert put_text(a, "{\"key\":\"k\",\"seconds\":600,\"duration\":3000,\"completed\":false,\"updated_at\":200}")
+        assert put_text(seed, "{\"key\":\"other\"}")
+        assert (position_of(d, "k") ?? pos(0, 0, false)).seconds == 600
+        assert !exists(a) && exists(seed)
+        assert put_text(a, "{\"key\":\"k\",\"seconds\":5,\"updated_at\":100}")
+        assert (position_of(d, "k") ?? pos(0, 0, false)).seconds == 600
+        let args = mpv_tracking_args(d, "btih:abc:2")
+        assert args.len() == 2 && args[0].ends_with("torflix_tracker.lua")
+        let state = after_prefix(args[1], "--script-opts=torflix-state_file=") ?? ""
+        assert (read_text(state) ?? "") == "{\"key\":\"btih:abc:2\"}"
+    }
+}
+
+test "m3u playlists" {
+    let text = """
+#EXTM3U
+#EXTINF:-1 tvg-id="cnn.us" group-title="News",CNN HD
+http://example.com/cnn.m3u8
+#EXTINF:-1 tvg-id='bbc.uk' group-title='News, World',BBC World News, Live
+http://example.com/bbc.m3u8
+
+#EXTINF:-1,Discovery Channel
+#EXTVLCOPT:http-user-agent=Foo
+http://example.com/discovery.m3u8
+"""
+    let c = parse_m3u(text)
+    assert c.len() == 3
+    assert c[0].name == "CNN HD" && c[0].group == "News"
+    assert c[1].name == "BBC World News, Live" && c[1].group == "News, World"
+    assert c[2].name == "Discovery Channel" && c[2].group == ""
+    assert c[2].url == "http://example.com/discovery.m3u8"
+    assert m3u_attr("#EXTINF:-1 xtvg-logo=\"no\" tvg-logo=\"yes\",A", "tvg-logo") == "yes"
+    assert filter_channels(c, "NEWS").len() == 2
+    assert filter_channels(c, "").len() == 3
+}

@@ -1,0 +1,96 @@
+namespace torflix
+
+priv fn se(text: str) -> str {
+    match parse_season_episode(text) { .Some(p) => "${p.0}x${p.1}", .None => "none" }
+}
+
+priv fn pack(text: str) -> str {
+    let .Some(rs) = pack_seasons(text) else { return "none" }
+    let out: Vec<str> = []
+    for r in rs { out.push("${r.0}-${r.1}") }
+    "[${join(out, ",")}]"
+}
+
+test "season and episode formats" {
+    assert se("Show.S01E02.1080p") == "1x2"
+    assert se("show s1 e10") == "1x10"
+    assert se("Show 3x07 HDTV") == "3x7"
+    assert se("Show Season 2 Episode 9") == "2x9"
+    assert se("Breaking Bad (2008) S01 (2160p)\nBreaking Bad S01E01.mkv") == "1x1"
+    assert se("Complete S01-S05 1080p x264") == "none"
+    assert se("Movie.2010.1080p.x264") == "none"
+}
+
+test "season packs" {
+    assert is_season_pack("Breaking.Bad.S02.1080p.BluRay.x264", 2)
+    assert !is_season_pack("Breaking.Bad.S02.1080p.BluRay.x264", 3)
+    assert is_season_pack("Breaking Bad Season 3 Complete 720p", 3)
+    assert is_season_pack("Breaking Bad S01-S05 Complete 1080p", 4)
+    assert is_season_pack("Breaking Bad S01-05 2160p", 5)
+    assert is_season_pack("Breaking Bad Seasons 1-5 BluRay", 2)
+    assert is_season_pack("Breaking Bad The Complete Series 1080p", 4)
+    assert !is_season_pack("Breaking.Bad.S02E03.1080p", 2)
+    assert !is_season_pack("Breaking Bad 1080p WEB", 1)
+    assert !is_season_pack("Show S01 1080p DDP5 1 x264", 2)
+    assert is_season_pack("Nathan for You Season 1 2 3 4 - threesixtyp", 4)
+    assert !is_season_pack("Show Season 1 2 3 4", 5)
+    assert pack("Nathan For You S1-3 720p X265") == "[1-3]"
+    assert pack("Nathan.for.You.(2013-17).Season.1-4.720p") == "[1-4]"
+    assert pack("Show The Complete Series") == "[]"
+    assert pack("Show S01E02") == "none"
+}
+
+test "languages match whole words" {
+    assert parse_audio_tracks("Movie LENGTH extended SHINING") == ""
+    assert parse_audio_tracks("Dual Audio [Hindi + English] 1080p") == "English + Hindi + Dual audio"
+    assert parse_audio_tracks("MULTi.FRENCH.1080p") == "French + Multi audio"
+}
+
+test "quality and sizes" {
+    assert parse_quality("x.HDR.2160p") == "2160p"
+    assert parse_quality("HDRip") == ""
+    assert (parse_size("💾 700 MB") ?? 0) == 700 * 1048576
+    assert (parse_size("size:1.5GB") ?? 0) == 1610612736
+    assert parse_size("5.1 English").is_none()
+}
+
+test "release families" {
+    assert release_family("Movie.2010.1080p.WEBRip.x264") == "web"
+    assert release_family("Show.S01E01.720p.AMZN.WEB-DL") == "web"
+    assert release_family("Movie.2010.Blu-ray.Remux") == "bluray"
+    assert release_family("Movie 2010 HDTS x264") == "prerelease"
+    assert release_family("Show.S02E03.HDTV.x264") == "hdtv"
+    assert release_family("Telesync") == "prerelease"
+    assert release_family("Movie.2010.1080p.x264") == ""
+}
+
+test "download folder names are safe" {
+    assert safe_dir_name("Inception (2010)") == "Inception (2010)"
+    assert safe_dir_name("The Office S01E03 · Health Care") == "The Office S01E03 · Health Care"
+    assert safe_dir_name("AC/DC: Live\\2024?") == "AC_DC_ Live_2024_"
+    assert safe_dir_name("  spaced   out \n title ") == "spaced out title"
+    assert safe_dir_name("trailing dots...") == "trailing dots"
+    assert safe_dir_name("") == "download"
+    assert safe_dir_name("...") == "download"
+    assert safe_dir_name("CON") == "_CON"
+    assert safe_dir_name("com1.mkv") == "_com1.mkv"
+    assert safe_dir_name("Contact (1997)") == "Contact (1997)"
+    assert std.text.char_count(safe_dir_name(std.text.repeat("ザ", 200))) == 100
+}
+
+test "download size shares a unit where it can" {
+    assert progress_size(0, 0) == "-"
+    assert progress_size(2000, 2000) == "2.0 KiB"
+    assert progress_size(3000, 2000) == "2.0 KiB"
+    assert progress_size(1288490189, 2147483648) == "1.2/2.0 GiB"
+    assert progress_size(943718400, 2147483648) == "900.0 MiB/2.0 GiB"
+}
+
+test "urls round-trip and dates read" {
+    assert urlencode("breaking bad & co é") == "breaking%20bad%20%26%20co%20%C3%A9"
+    assert urldecode("breaking%20bad+%26%20co%20%C3%A9") == "breaking bad & co é"
+    assert date_of(1798156800) == "2026-12-25"
+    assert date_of(951782400) == "2000-02-29"
+    assert unescape_html("Grey&#039;s &amp; co") == "Grey's & co"
+    assert is_video("a/b.MKV") && !is_video("mkv") && !is_video("a.srt")
+}

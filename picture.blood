@@ -1,0 +1,414 @@
+/// Posters on screen.
+///
+/// Where the terminal can show pictures it is handed the picture itself, as
+/// sixels or in kitty's protocol; anywhere else it's drawn with coloured
+/// blocks. The frame leaves blank cells for a picture, which is written over
+/// them once the frame is out, see `App.put_picture`.
+namespace torflix
+
+@derive(Copy, Eq)
+pub enum Gfx { Asking, Blocks, Sixel, Kitty }
+
+/// Where a picture goes, in cells from the top left.
+@derive(Eq)
+pub struct Slot {
+    pub id: str
+    pub x: u64
+    pub y: u64
+    pub cols: u64
+    pub rows: u64
+}
+
+/// A poster ready for the screen. Both empty when there is none.
+pub struct Art {
+    /// Seven bytes a cell: which dots are lit (1 top left, 2 top right, 4 bottom
+    /// left, 8 bottom right), their colour, and the colour of the rest.
+    pub cells: Vec<u8> = []
+    /// What to send to the terminal, at the slot's corner.
+    pub code: str = ""
+}
+
+pub struct PictureJob {
+    pub key: str
+    pub id: str
+    pub cols: u64
+    pub rows: u64
+    pub cell: (u64, u64)
+    pub gfx: Gfx
+}
+
+pub fn Slot.key(s: Slot) -> str { "${s.id}:${s.cols}:${s.rows}" }
+
+/// The columns a 2:3 poster takes at `rows` rows, and no more than `most`, with
+/// the rows that are left of it then.
+pub fn poster_box(rows: u64, most: u64, cell: (u64, u64)) -> (u64, u64) {
+    let (cw, ch) = if cell.0 > 0 && cell.1 > 0 { cell } else { (1u64, 2u64) }
+    let cols = (rows * ch * 2 + cw * 3 / 2) / (cw * 3)
+    if cols <= most { (std.num.max(cols, 1), rows) } else { (most, std.num.max(most * cw * 3 / (ch * 2), 1)) }
+}
+
+pub fn make_art(d: Dirs, j: PictureJob) -> Art needs { Native, std.sys.Fs } {
+    try {
+        let img = image.decode(poster_file(d, j.id)?, image.Caps { max_pixels: 16_000_000 })?
+        if j.gfx == Gfx.Blocks {
+            let small = image.resize(img, (j.cols * 2).to_u32(), (j.rows * 2).to_u32())?
+            return Art { cells: to_cells(small.pixels, j.cols, j.rows) }
+        }
+        // Sixels come six rows at a time, and one row too many would scroll.
+        let h = j.rows * j.cell.1 / 6 * 6
+        let w = j.cols * j.cell.0
+        let full = image.resize(img, w.to_u32(), h.to_u32())?
+        Art { code: if j.gfx == Gfx.Kitty { kitty(image.png_encode(full)?, j.cols, j.rows) } else { sixels(full.pixels, w, h) } }
+    } catch { _ => Art {} }
+}
+
+/// The picture as it came, kept between runs.
+priv fn poster_file(d: Dirs, id: str) -> Vec<u8> needs { Native, std.sys.Fs } fails { Fault } {
+    // It ends up in a path.
+    if !id.starts_with("tt") || to_u64(id[2..].clone()) is .None { fail Fault { msg: "no poster" } }
+    let dir = std.path.join(d.cache, "posters")
+    let path = std.path.join(dir, "$id.jpg")
+    if exists(path) { return try { std.sys.Fs.read(path)? } catch { _ => fail Fault { msg: "no poster" } } }
+    let (status, _, body) = native_fetch("https://images.metahub.space/poster/medium/$id/img", UA, "", 12_000)
+    if status != 200 || body.len() > 8_388_608 { fail Fault { msg: "no poster" } }
+    try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.write(path, body.clone())? } catch { _ => () }
+    body
+}
+
+// Blocks
+
+/// A cell holds four dots but only two colours, so each gets the split of its
+/// dots that loses the least.
+pub fn to_cells(px: Vec<u8>, cols: u64, rows: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let stride = cols * 2
+    for y in 0..rows { for x in 0..cols {
+        let at: [u64; 4] = [(y * 2 * stride + x * 2) * 4, (y * 2 * stride + x * 2 + 1) * 4, ((y * 2 + 1) * stride + x * 2) * 4, ((y * 2 + 1) * stride + x * 2 + 1) * 4]
+        let best: u64 = std.u64.MAX
+        let pick: [u64; 7] = [0; 7]
+        // The other eight splits are these with the two colours swapped.
+        for mask in 0..8u64 {
+            let sum: [u64; 6] = [0; 6]
+            let n: [u64; 2] = [0; 2]
+            for i in 0..4u64 {
+                let side = if (mask >> i) & 1 == 1 { 0u64 } else { 1u64 }
+                n[side] += 1
+                for c in 0..3u64 { sum[side * 3 + c] += px[at[i] + c].to_u64() }
+            }
+            for c in 0..6u64 { if n[c / 3] > 0 { sum[c] = sum[c] / n[c / 3] } }
+            let loss: u64 = 0
+            for i in 0..4u64 {
+                let side = if (mask >> i) & 1 == 1 { 0u64 } else { 1u64 }
+                for c in 0..3u64 {
+                    let (p, q) = (px[at[i] + c].to_u64(), sum[side * 3 + c])
+                    let gap = if p > q { p - q } else { q - p }
+                    loss += gap * gap
+                }
+            }
+            if loss < best { best = loss; pick = [mask, sum[0], sum[1], sum[2], sum[3], sum[4], sum[5]] }
+        }
+        for v in pick { out.push(v.to_u8()) }
+    } }
+    out
+}
+
+// Kitty
+
+const KITTY_ID: str = "31415"
+
+priv fn kitty(png: Vec<u8>, cols: u64, rows: u64) -> str {
+    let data = std.enc.base64_str(png.view_of(), .Standard)
+    let out = ""
+    let over = false
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min(at + 4096, data.len())
+        let more = if end < data.len() { 1u64 } else { 0u64 }
+        let head = if at == 0 { "a=T,q=2,f=100,i=$KITTY_ID,p=1,c=$cols,r=$rows,C=1," } else { "" }
+        out.push("\x1b_G${head}m=$more;${data[at..end]}\x1b\\")
+        at = end
+    }
+    out
+}
+
+// Sixels
+
+const COLORS: u64 = 255
+
+/// A box of colours still to be split, over a stretch of the list of shades.
+@derive(Copy)
+struct Shades { from: u64, to: u64, axis: u64, weight: u64 }
+
+priv fn shade(c: u64, axis: u64) -> u64 { (c >> (axis * 5)) & 31 }
+
+priv fn boxed(list: Vec<u64>, count: Vec<u64>, from: u64, to: u64) -> Shades {
+    let (axis, widest, n) = (0u64, 0u64, 0u64)
+    for i in from..to { n += count[list[i]] }
+    for a in 0..3u64 {
+        let (lo, hi) = (31u64, 0u64)
+        for i in from..to { let s = shade(list[i], a); lo = std.num.min(lo, s); hi = std.num.max(hi, s) }
+        if hi >= lo && hi - lo > widest { widest = hi - lo; axis = a }
+    }
+    Shades { from, to, axis, weight: n * widest }
+}
+
+/// The colours that suit the picture best, by median cut over 15-bit shades.
+/// Three bytes each.
+priv fn palette(px: Vec<u8>) -> Vec<u8> {
+    let count: Vec<u64> = std.Vec.filled(32768, 0)
+    let sums: Vec<u64> = std.Vec.filled(98304, 0)
+    let i: u64 = 0
+    while i + 3 < px.len() {
+        let (r, g, b) = (px[i].to_u64(), px[i + 1].to_u64(), px[i + 2].to_u64())
+        let c = (r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10)
+        count[c] += 1
+        sums[c * 3] += r
+        sums[c * 3 + 1] += g
+        sums[c * 3 + 2] += b
+        i += 4
+    }
+    let list: Vec<u64> = []
+    for c in 0..32768u64 { if count[c] > 0 { list.push(c) } }
+    let boxes: Vec<Shades> = [boxed(list, count, 0, list.len())]
+    while boxes.len() < COLORS {
+        let at: u64 = 0
+        for b in 1..boxes.len() { if boxes[b].weight > boxes[at].weight { at = b } }
+        let b = boxes[at]
+        if b.weight == 0 { break }
+        let part = list[b.from..b.to].to_vec()
+        part.sort_by { x, y => std.Ord.cmp(shade(x, b.axis), shade(y, b.axis)) }
+        let all: u64 = 0
+        for c in part { all += count[c] }
+        let (cut, seen) = (0u64, 0u64)
+        for k in 0..part.len() {
+            list[b.from + k] = part[k]
+            // Never between two of the same shade: that would be the same box twice.
+            if cut == 0 && k > 0 && shade(part[k], b.axis) != shade(part[k - 1], b.axis) && seen * 2 >= all { cut = k }
+            seen += count[part[k]]
+        }
+        if cut == 0 {
+            // More than half is one shade, at the far end.
+            for k in 1..part.len() { if shade(part[k], b.axis) != shade(part[k - 1], b.axis) { cut = k } }
+        }
+        boxes[at] = boxed(list, count, b.from, b.from + cut)
+        boxes.push(boxed(list, count, b.from + cut, b.to))
+    }
+    let out: Vec<u8> = []
+    for b in boxes {
+        let (n, r, g, bl) = (0u64, 0u64, 0u64, 0u64)
+        for k in b.from..b.to { let c = list[k]; n += count[c]; r += sums[c * 3]; g += sums[c * 3 + 1]; bl += sums[c * 3 + 2] }
+        if n > 0 { out.push((r / n).to_u8()); out.push((g / n).to_u8()); out.push((bl / n).to_u8()) }
+    }
+    out
+}
+
+priv fn nearest(pal: Vec<u8>, r: i64, g: i64, b: i64) -> u64 {
+    let (at, best) = (0u64, std.i64.MAX)
+    for i in 0..pal.len() / 3 {
+        let (x, y, z) = (pal[i * 3].to_i64() - r, pal[i * 3 + 1].to_i64() - g, pal[i * 3 + 2].to_i64() - b)
+        // Eyes are keenest on green, least on blue.
+        let far = x * x * 3 + y * y * 6 + z * z
+        if far < best { best = far; at = i }
+    }
+    at
+}
+
+priv fn byte_of(v: i64) -> i64 { if v < 0 { 0 } else if v > 255 { 255 } else { v } }
+
+/// A picture of `w` by `h` RGBA pixels as sixels; `h` is a multiple of six.
+pub fn sixels(px: Vec<u8>, w: u64, h: u64) -> str {
+    let pal = palette(px)
+    let n = pal.len() / 3
+    // Which colour each pixel gets. What rounding loses is passed on to the
+    // neighbours, or skies would come out in bands.
+    let near: Vec<u16> = std.Vec.filled(32768, 65535)
+    let dots: Vec<u8> = std.Vec.filled(w * h, 0)
+    let here: Vec<i64> = std.Vec.filled((w + 2) * 3, 0)
+    for y in 0..h {
+        let below: Vec<i64> = std.Vec.filled((w + 2) * 3, 0)
+        for x in 0..w {
+            let p = (y * w + x) * 4
+            let r = byte_of(px[p].to_i64() + here[(x + 1) * 3] / 16)
+            let g = byte_of(px[p + 1].to_i64() + here[(x + 1) * 3 + 1] / 16)
+            let b = byte_of(px[p + 2].to_i64() + here[(x + 1) * 3 + 2] / 16)
+            let c = ((r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10)).to_u64()
+            if near[c] == 65535 { near[c] = nearest(pal, (r & 248) + 4, (g & 248) + 4, (b & 248) + 4).to_u16() }
+            let i = near[c].to_u64()
+            dots[y * w + x] = i.to_u8()
+            let off: [i64; 3] = [r - pal[i * 3].to_i64(), g - pal[i * 3 + 1].to_i64(), b - pal[i * 3 + 2].to_i64()]
+            for k in 0..3u64 {
+                here[(x + 2) * 3 + k] += off[k] * 7
+                below[x * 3 + k] += off[k] * 3
+                below[(x + 1) * 3 + k] += off[k] * 5
+                below[(x + 2) * 3 + k] += off[k]
+            }
+        }
+        here = below
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("\x1bP0;1;0q\"1;1;$w;$h")
+    for i in 0..n { out.push_str("#$i;2;${percent(pal[i * 3])};${percent(pal[i * 3 + 1])};${percent(pal[i * 3 + 2])}") }
+    let marks: Vec<u8> = std.Vec.filled(n * w, 0)
+    let used: Vec<bool> = std.Vec.filled(n, false)
+    let y: u64 = 0
+    while y < h {
+        for row in 0..std.num.min(6, h - y) { for x in 0..w {
+            let c = dots[(y + row) * w + x].to_u64()
+            used[c] = true
+            marks[c * w + x] = marks[c * w + x] | (1u8 << row.to_u8())
+        } }
+        let first = true
+        for c in 0..n {
+            if !used[c] { continue }
+            if !first { out.push_str("$") }
+            first = false
+            out.push_str("#$c")
+            let x: u64 = 0
+            while x < w {
+                let m = marks[c * w + x]
+                let end = x + 1
+                while end < w && marks[c * w + end] == m { end += 1 }
+                let run = end - x
+                // Nothing more in this row: the next one starts over anyway.
+                if m == 0 && end == w { break }
+                if run > 3 { out.push_str("!$run"); out.push_byte(63 + m) } else { for _ in 0..run { out.push_byte(63 + m) } }
+                x = end
+            }
+            for k in 0..w { marks[c * w + k] = 0 }
+            used[c] = false
+        }
+        y += 6
+        if y < h { out.push_str("-") }
+    }
+    out.push_str("\x1b\\")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn percent(v: u8) -> u64 { (v.to_u64() * 100 + 127) / 255 }
+
+// On and off the screen
+
+priv fn at_cell(x: u64, y: u64) -> str { "\x1b[${y + 1};${x + 1}H" }
+
+/// The picture at its slot, leaving the cursor and its colours as they were.
+pub fn placed(s: Slot, code: str) -> str { "\x1b7${at_cell(s.x, s.y)}$code\x1b8" }
+
+/// Blank its cells again, which takes the picture with them.
+pub fn wiped(s: Slot, gfx: Gfx) -> str {
+    if gfx == Gfx.Kitty { return "\x1b_Ga=d,d=I,i=$KITTY_ID,q=2\x1b\\" }
+    let out = "\x1b7\x1b[0m"
+    for y in 0..s.rows { out.push(at_cell(s.x, s.y + y)); out.push(" ".repeat(s.cols)) }
+    out.push("\x1b8")
+    out
+}
+
+/// Asks for the size of a cell in pixels, then for the terminal's features,
+/// which every terminal answers.
+pub const ASK_TERMINAL: str = "\x1b[16t\x1b[c"
+
+/// The answers to `ASK_TERMINAL`, among whatever else came in.
+pub fn App.heard(mut a: App, rx: str) {
+    // CSI 6 ; height ; width t
+    if find_in(rx, "\x1b[6;") is .Some(at) {
+        let rest = rx[at + 4..].clone()
+        if find_in(rest, "t") is .Some(end) {
+            let list = rest[..end].clone()
+            let p = list.split(";")
+            if p.len() == 2 { a.cell = (to_u64(p[1]) ?? 0, to_u64(p[0]) ?? 0) }
+        }
+    }
+    if says_sixel(rx) { a.sixel = true }
+    if a.gfx == Gfx.Asking && a.sixel && a.cell.0 > 0 && a.cell.1 > 0 { a.gfx = .Sixel }
+}
+
+/// CSI ? 62 ; 4 ; 22 c: a 4 past the first says sixels.
+pub fn says_sixel(rx: str) -> bool {
+    let .Some(at) = rfind_in(rx, "\x1b[?") else { return false }
+    let rest = rx[at + 3..].clone()
+    let .Some(end) = find_in(rest, "c") else { return false }
+    let list = rest[..end].clone()
+    let p = list.split(";")
+    for i in 1..p.len() { if p[i] == "4" { return true } }
+    false
+}
+
+/// Where the picture itself goes. Not under a popup: it would cover it.
+pub fn App.poster_slot(a: App) -> Option<Slot> {
+    if a.help || a.links.is_some() || a.under() != a.screen { return .None }
+    a.poster_place()
+}
+
+/// The room the page keeps for a poster, if it shows one.
+pub fn App.poster_place(a: App) -> Option<Slot> {
+    if a.size.0 < 44 || a.size.1 < 8 { return .None }
+    let page = a.under()
+    let t: Option<Title> = match page {
+        .Home => if a.typing && a.query.starts_with("/") { Option.None } else { a.home.picked() }
+        .Discover => a.found.picked()
+        .Title => match a.open { .Some(o) => Option.Some(o.title.clone()), .None => .None }
+        _ => .None
+    }
+    let .Some(x) = t else { return .None }
+    if !x.id.starts_with("tt") { return .None }
+    let g = page_box(a)
+    let (rows, most, x0) = if page == Screen.Title { (card_rows(g.w, g.h), g.w / 3, g.x + POSTER_IN) } else if g.side > 0 { (side_rows(g.h), g.side - 2 * POSTER_IN, g.x + g.w - g.side + POSTER_IN) } else { (0u64, 0u64, 0u64) }
+    if rows == 0 { return .None }
+    let (cols, tall) = poster_box(rows, most, a.cell)
+    .Some(Slot { id: x.id.clone(), x: x0, y: POSTER_Y, cols, rows: tall })
+}
+
+pub fn App.art_of(a: App, s: Slot) -> Option<Art> {
+    let art: Option<Art> = try { .Some(a.arts.get(a.art_key(s))?) } catch { _ => .None }
+    art
+}
+pub fn App.art_key(a: App, s: Slot) -> str { "${s.key()}:${a.cell.0}:${a.cell.1}" }
+
+/// Have the poster made that the screen has a place for.
+pub fn App.want_poster(mut a: App) {
+    if a.gfx == Gfx.Asking { return }
+    let .Some(s) = a.poster_slot() else { return }
+    let key = a.art_key(s)
+    if a.arts.contains(key) || !a.art_asked.insert(key.clone()) { return }
+    // A picture is some 200 kB, and only the last few are worth keeping.
+    if a.arts.len() >= 48 { a.arts = Map.new(); a.art_asked = Set.new(); let _ = a.art_asked.insert(key.clone()) }
+    a.jobs.push(.Poster(PictureJob { key, id: s.id.clone(), cols: s.cols, rows: s.rows, cell: a.cell, gfx: a.gfx }))
+}
+
+/// What to write to the terminal between frames so its picture is the one the
+/// screen wants. `settled` when the last frame is out and the next yet to come.
+pub fn App.put_picture(mut a: App, settled: bool) -> str {
+    if a.gfx != Gfx.Sixel && a.gfx != Gfx.Kitty { return "" }
+    let want = a.poster_slot()
+    if want.is_some() && same_slot(want, a.shown) { return "" }
+    let code = ""
+    if want is .Some(s) { if a.art_of(s) is .Some(art) { code = art.code.clone() } }
+    if code.len() == 0 { want = .None }
+    if same_slot(want, a.shown) { return "" }
+    let out = ""
+    let over = false
+    if a.shown is .Some(old) {
+        over = match want { .Some(s) => s.same_place(old), .None => false }
+        if !over { out = wiped(old, a.gfx) }
+        a.shown = .None
+    }
+    let .Some(s) = want else { return out }
+    // Its cells must be blank on screen first, or the next frame, blanking
+    // them, would take the picture along.
+    let clear = over || settled && match a.drawn { .Some(d) => d.same_place(s), .None => false }
+    if clear {
+        out.push(placed(s, code))
+        a.shown = .Some(s.clone())
+    } else if !a.nudged { a.nudged = true; a.nudge = true }
+    out
+}
+
+pub fn Slot.same_place(s: Slot, o: Slot) -> bool { s.x == o.x && s.y == o.y && s.cols == o.cols && s.rows == o.rows }
+priv fn same_slot(x: Option<Slot>, y: Option<Slot>) -> bool {
+    match (x, y) { (.Some(a), .Some(b)) => a.id == b.id && a.same_place(b), (.None, .None) => true, _ => false }
+}
+
+/// Every cell may have been written again, the picture's too.
+pub fn App.repainted(mut a: App) { a.shown = .None; a.drawn = .None }
+
+/// A cell nobody has measured yet.
+pub const NO_CELL: (u64, u64) = (0, 0)

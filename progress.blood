@@ -1,0 +1,172 @@
+/// Resume where you left off.
+///
+/// mpv runs a small Lua script that writes the playback position to a state
+/// file every few seconds and when it exits. torflix folds those into a store
+/// and starts the same file there next time. The tracker design is adapted
+/// from MovieBox-Tui (MIT).
+namespace torflix
+
+const MAX_POSITIONS: u64 = 500
+
+const TRACKER_LUA: str = r#"
+-- torflix playback tracker: records how far you got so torflix can resume.
+local options = require 'mp.options'
+local opts = { state_file = "" }
+options.read_options(opts, "torflix")
+
+local function read_key()
+    local f = io.open(opts.state_file, "r")
+    if not f then return nil end
+    local content = f:read("*a")
+    f:close()
+    return content and content:match('"key"%s*:%s*"([^"]*)"')
+end
+
+-- Read the key now: torflix may consume the state file while we're still playing.
+local key = opts.state_file ~= "" and read_key() or nil
+local pos, dur, completed = 0, 0, false
+
+mp.observe_property("time-pos", "number", function(_, v) if v then pos = v end end)
+mp.observe_property("duration", "number", function(_, v) if v then dur = v end end)
+
+local function write_state(finished)
+    if not key or (pos <= 0 and dur <= 0) then return end
+    if finished or (dur > 0 and pos >= 0.9 * dur) then completed = true end
+    local json = string.format(
+        '{"key":"%s","seconds":%d,"duration":%d,"completed":%s,"updated_at":%d}',
+        key, math.floor(pos + 0.5), math.floor(dur + 0.5),
+        completed and "true" or "false", os.time())
+    local tmp = opts.state_file .. ".tmp"
+    local f = io.open(tmp, "w")
+    if not f then return end
+    f:write(json)
+    f:close()
+    -- Windows won't rename over a file that is there.
+    if not os.rename(tmp, opts.state_file) then os.remove(opts.state_file); os.rename(tmp, opts.state_file) end
+end
+
+mp.register_event("end-file", function(e) if e and e.reason == "eof" then write_state(true) end end)
+mp.register_event("shutdown", function() write_state(false) end)
+mp.add_periodic_timer(5, function() write_state(false) end)
+"#
+
+@derive(std.Json)
+pub struct Position {
+    pub key: str
+    pub seconds: u64
+    /// 0 when it isn't known.
+    pub duration: u64 = 0
+    pub completed: bool = false
+    pub updated_at: i64 = 0
+}
+
+/// Where to resume from; 0 if it had barely started or is effectively finished.
+pub fn Position.resume_at(p: Position) -> u64 {
+    if p.completed || p.seconds < 30 { return 0 }
+    if p.duration > 0 && p.seconds * 10 >= p.duration * 9 { return 0 }
+    p.seconds - 5
+}
+
+pub fn Position.percent(p: Position) -> u64 {
+    if p.duration == 0 { return 0 }
+    (if p.seconds < p.duration { p.seconds } else { p.duration }) * 100 / p.duration
+}
+
+/// "42m left", "1h 5m left", or "" when the length isn't known.
+pub fn Position.remaining(p: Position) -> str {
+    if p.duration <= p.seconds { return "" }
+    let left = p.duration - p.seconds
+    if left < 60 { return "<1m left" }
+    if left < 3600 { return "${left / 60}m left" }
+    if left % 3600 < 60 { return "${left / 3600}h left" }
+    "${left / 3600}h ${left % 3600 / 60}m left"
+}
+
+pub fn info_hash_of(target: str) -> Option<str> {
+    let low = std.text.lower(target)
+    let .Some(at) = find_in(low, "xt=urn:btih:") else { return .None }
+    let from = at + 12
+    let to = from
+    while to < low.len() && is_alnum(low.byte(to)) { to += 1 }
+    if to - from == 40 || to - from == 32 { .Some(low[from..to].clone()) } else { .None }
+}
+
+/// Keys go into a JSON seed the Lua script pattern-matches, so no quotes or backslashes.
+priv fn plain_key(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        if i == 600 { break }
+        let b = s.byte(i)
+        out.push(if b == '"' || b == '\\' || b < 32 || b == 127 { 95 } else { b })
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Identifies one file inside a torrent across sessions: info hash plus file index.
+pub fn torrent_key(target: str, file_idx: u64) -> str {
+    match info_hash_of(target) {
+        .Some(hash) => "btih:$hash:$file_idx"
+        .None => "src:${plain_key(target)}:$file_idx"
+    }
+}
+
+pub fn url_key(url: str) -> str { "url:${plain_key(url)}" }
+
+pub fn load_positions(d: Dirs) -> Vec<Position> needs { std.sys.Fs, std.sys.Clock } {
+    load_json<Vec<Position>>(std.path.join(d.data, "progress.json")) ?? []
+}
+
+pub fn trim_positions(mut list: Vec<Position>) {
+    list.sort_by { a, b => std.Ord.cmp(b.updated_at, a.updated_at) }
+    list.truncate(MAX_POSITIONS)
+}
+
+/// Fold what mpv recorded into the store, and return the store.
+pub fn reconcile_positions(d: Dirs) -> Vec<Position> needs { std.sys.Fs, std.sys.Clock } {
+    let list = load_positions(d)
+    let dir = std.path.join(d.data, "playback")
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return list }
+    let changed = false
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        let path = std.path.join(dir, e.name)
+        let text = read_text(path) ?? ""
+        let got: Option<Position> = try { .Some(std.json.decode<Position>(text)?) } catch { _ => .None }
+        match got {
+            .Some(p) => {
+                let newer = !(list.any { x => x.key == p.key && x.updated_at > p.updated_at })
+                if newer {
+                    list.retain { x => x.key != p.key }
+                    list.push(p.clone())
+                    changed = true
+                }
+                // mpv rewrites it on its next tick if it's still playing.
+                let _ = remove_file(path)
+            }
+            // Just the seed: mpv hasn't recorded anything yet. Dropped once it's old.
+            .None => if (file_age(path) ?? 0) > 172800 { let _ = remove_file(path) }
+        }
+    }
+    if changed {
+        trim_positions(mut list)
+        let _ = save_json(std.path.join(d.data, "progress.json"), list)
+    }
+    list
+}
+
+pub fn position_of(d: Dirs, key: str) -> Option<Position> needs { std.sys.Fs, std.sys.Clock } {
+    for p in reconcile_positions(d) {
+        if p.key == key { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// mpv arguments that load the tracker for `key`; none if the script can't be set up.
+pub fn mpv_tracking_args(d: Dirs, key: str) -> Vec<str> needs { std.sys.Fs } {
+    let script = std.path.join(d.data, "scripts/torflix_tracker.lua")
+    if (read_text(script) ?? "") != TRACKER_LUA && !put_text(script, TRACKER_LUA) { return [] }
+    let k = plain_key(key)
+    let state = std.path.join(d.data, "playback/${safe_file_name(k)}-${stable_hash(k)}.json")
+    if !put_text(state, "{\"key\":\"$k\"}") { return [] }
+    ["--script=$script", "--script-opts=torflix-state_file=$state"]
+}

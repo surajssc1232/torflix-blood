@@ -1,0 +1,25 @@
+/// torflix, the terminal torrent streamer, written in Blood.
+Package {
+    name: "torflix"
+    version: "0.1.0"
+    entry: "torflix.main"
+    // `sh engine/build.sh` puts the library these come from in lib/.
+    ffi: Ffi {
+        symbols: ["tf_*"]
+        common: Link { lib_dirs: ["lib"], libs: ["torflix_engine"] }
+        linux: Link { libs: ["gcc_s", "m", "dl", "pthread"] }
+        macos: Link { frameworks: ["CoreFoundation", "Security", "SystemConfiguration"] }
+        windows: Link { libs: ["advapi32", "bcrypt", "crypt32", "dbghelp", "iphlpapi", "kernel32", "ntdll", "ole32", "secur32", "user32", "userenv", "ws2_32"] }
+    }
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }
+    ]
+}

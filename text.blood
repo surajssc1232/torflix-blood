@@ -1,0 +1,226 @@
+/// Small text helpers the rest of the app leans on.
+namespace torflix
+
+pub fn is_alnum(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+pub fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+pub fn all_digits(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if !is_digit(b) { return false }
+    }
+    s.len() > 0
+}
+
+/// The runs of ASCII letters and digits in `text`.
+pub fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        if !is_alnum(bytes[i]) {
+            if i > start { out.push(text[start..i].clone()) }
+            start = i + 1
+        }
+    }
+    if text.len() > start { out.push(text[start..].clone()) }
+    out
+}
+
+pub fn join(parts: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(sep) }
+        out.push(parts[i])
+    }
+    out
+}
+
+pub fn find_in(s: str, needle: str) -> Option<u64> { try { .Some(std.text.find(s, needle)?) } catch { _ => .None } }
+
+pub fn rfind_in(s: str, needle: str) -> Option<u64> { try { .Some(std.text.rfind(s, needle)?) } catch { _ => .None } }
+
+pub fn after_prefix(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) { .Some(s[prefix.len()..].clone()) } else { .None }
+}
+
+pub fn before_suffix(s: str, suffix: str) -> Option<str> {
+    if s.ends_with(suffix) { .Some(s[..s.len() - suffix.len()].clone()) } else { .None }
+}
+
+pub fn to_u64(s: str) -> Option<u64> {
+    if !all_digits(s) { return .None }
+    try { .Some(std.text.parse_u64(s)?) } catch { _ => .None }
+}
+
+pub fn to_f64(s: str) -> Option<f64> {
+    if s.len() == 0 || !(is_digit(s.byte(0)) || s.byte(0) == '.' || s.byte(0) == '-') { return .None }
+    try { .Some(std.num.parse_f64(s)?) } catch { _ => .None }
+}
+
+/// Case-insensitive equality.
+pub fn same(a: str, b: str) -> bool { std.text.lower(a) == std.text.lower(b) }
+
+pub fn has(s: str, needle: str) -> bool { find_in(s, needle).is_some() }
+
+/// Everything on one line, single-spaced.
+pub fn squeeze(s: str) -> str { join(std.text.split_whitespace(s), " ") }
+
+/// "x" when it says something, nothing when it's blank.
+pub fn filled(s: str) -> Option<str> {
+    let t = s.trim()
+    if t.len() == 0 { .None } else { .Some(t) }
+}
+
+pub fn pad2(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn fixed(x: f64, decimals: u8) -> str {
+    let out: str = ""
+    std.text.push_f64(mut out, x, decimals)
+    out
+}
+
+/// The first `n` characters.
+pub fn first_chars(s: str, n: u64) -> str {
+    let out: str = ""
+    let k: u64 = 0
+    for c in s.chars() {
+        if k == n { break }
+        std.text.push_scalar(mut out, c)
+        k += 1
+    }
+    out
+}
+
+pub fn snip(s: str) -> str {
+    let t = s.trim()
+    if std.text.char_count(t) <= 48 { t } else { "${first_chars(t, 48)}…" }
+}
+
+pub fn urlencode(s: str) -> str {
+    let out: str = ""
+    let hex = "0123456789ABCDEF"
+    for b in std.bytes.of_str(s) {
+        if is_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' {
+            std.text.push_byte(mut out, b)
+        } else {
+            out.push("%")
+            std.text.push_byte(mut out, hex.byte((b >> 4).to_u64()))
+            std.text.push_byte(mut out, hex.byte((b & 15).to_u64()))
+        }
+    }
+    out
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+pub fn urldecode(s: str) -> str {
+    let out: Vec<u8> = []
+    let bytes = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < bytes.len() {
+        if bytes[i] == '%' && i + 2 < bytes.len() {
+            if hex_value(bytes[i + 1]) is .Some(hi) {
+                if hex_value(bytes[i + 2]) is .Some(lo) {
+                    out.push(hi * 16 + lo)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push(if bytes[i] == '+' { ' ' } else { bytes[i] })
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn unescape_html(s: str) -> str {
+    let out = s.clone()
+    for (from, to) in [("&#039;", "'"), ("&apos;", "'"), ("&#39;", "'"), ("&#x27;", "'"), ("&quot;", "\""), ("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", " "), ("&amp;", "&")] {
+        if has(out, from) { out = std.text.replace(out, from, to) }
+    }
+    out
+}
+
+pub fn human_bytes(n: u64) -> str {
+    let units = ["B", "KiB", "MiB", "GiB", "TiB"]
+    let v = n.to_f64()
+    let i: u64 = 0
+    while v >= 1024.0 && i < 4 {
+        v = v / 1024.0
+        i += 1
+    }
+    if i == 0 { "$n B" } else { "${fixed(v, 1)} ${units[i]}" }
+}
+
+/// "1.2/2.0 GiB" while a download runs, "2.0 GiB" once it's all there. Both
+/// halves share a unit where they can, so the column stays narrow.
+pub fn progress_size(done: u64, total: u64) -> str {
+    if total == 0 { return "-" }
+    if done >= total { return human_bytes(total) }
+    let d = human_bytes(done)
+    let t = human_bytes(total)
+    let dp = d.split(" ")
+    let tp = t.split(" ")
+    if dp[1] == tp[1] { "${dp[0]}/$t" } else { "$d/$t" }
+}
+
+/// A folder name for a download, safe on every platform: no path separators or
+/// characters Windows rejects, no trailing dots or spaces, not a reserved name.
+pub fn safe_dir_name(label: str) -> str {
+    let cleaned: Vec<u8> = []
+    for b in std.bytes.of_str(label) {
+        let bad = b == '/' || b == '\\' || b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|'
+        cleaned.push(if bad { 95 } else if b < 32 || b == 127 { 32 } else { b })
+    }
+    let name = first_chars(squeeze(std.text.from_utf8_lossy(cleaned.view_of())), 100)
+    while name.len() > 0 && (name.ends_with(".") || name.ends_with(" ")) { name = name[..name.len() - 1].clone() }
+    while name.len() > 0 && (name.starts_with(".") || name.starts_with(" ")) { name = name[1..].clone() }
+    if name.len() == 0 { return "download" }
+    let stem = std.text.upper(name.split(".")[0])
+    let reserved = stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL"
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.byte(3) >= '1' && stem.byte(3) <= '9')
+    if reserved { "_$name" } else { name }
+}
+
+const VIDEO_EXTS: [str; 11] = ["mkv", "mp4", "avi", "webm", "mov", "m4v", "ts", "flv", "wmv", "mpg", "mpeg"]
+
+pub fn is_video(name: str) -> bool {
+    let .Some(dot) = rfind_in(name, ".") else { return false }
+    let ext = std.text.lower(name[dot + 1..])
+    for v in VIDEO_EXTS {
+        if v == ext { return true }
+    }
+    false
+}
+
+/// Days since 1970-01-01 as a civil date (Howard Hinnant's algorithm).
+pub fn civil(days: i64) -> (i64, u64, u64) {
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    (y, m.to_u64(), d.to_u64())
+}
+
+/// "2026-12-25" for a Unix time in seconds.
+pub fn date_of(secs: i64) -> str {
+    let (y, m, d) = civil(secs / 86400)
+    "$y-${pad2(m)}-${pad2(d)}"
+}
+
+/// "2026-12-25 14:05" for a Unix time in seconds.
+pub fn stamp_of(secs: i64) -> str {
+    let s = (secs % 86400).to_u64()
+    "${date_of(secs)} ${pad2(s / 3600)}:${pad2(s % 3600 / 60)}"
+}

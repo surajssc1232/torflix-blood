@@ -1,0 +1,38 @@
+namespace torflix
+
+/// Left half one colour, right half another, `w` by `h`.
+priv fn two_tone(w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..h { for x in 0..w { for v in (if x * 2 < w { [255u8, 0, 0, 255] } else { [0u8, 0, 255, 255] }) { out.push(v) } } }
+    out
+}
+
+test "sixels carry the picture" {
+    assert sixels(two_tone(8, 12), 8, 12) == "\x1bP0;1;0q\"1;1;8;12#0;2;0;0;100#1;2;100;0;0#0!4?!4~$#1!4~-#0!4?!4~$#1!4~\x1b\\"
+}
+
+test "many colours still come to a palette" {
+    let px: Vec<u8> = []
+    for y in 0..60u64 { for x in 0..64u64 { for v in [(x * 4).to_u8(), (y * 4).to_u8(), ((x + y) * 2).to_u8(), 255u8] { px.push(v) } } }
+    let s = sixels(px, 64, 60)
+    assert s.starts_with("\x1bP0;1;0q\"1;1;64;60#0;2;") && s.ends_with("\x1b\\") && has(s, "#254;2;") && !has(s, "#255;2;")
+}
+
+test "blocks split a cell where its colours do" {
+    // One cell: left dots red, right ones blue.
+    let c = to_cells(two_tone(2, 2), 1, 1)
+    let left_lit = c[0] == 5 && c[1] == 255 && c[6] == 255
+    let right_lit = c[0] == 2 || c[0] == 10
+    assert c.len() == 7 && (left_lit || right_lit)
+}
+
+test "a poster keeps its shape" {
+    assert poster_box(22, 56, (11, 26)).0 == 35
+    let (c, r) = poster_box(22, 20, (10, 20))
+    assert c == 20 && r == 15
+    assert poster_box(12, 56, (0, 0)).0 == 16
+}
+
+test "the terminal says whether it does sixels" {
+    assert says_sixel("\x1b[?62;4;22;28;29c") && !says_sixel("\x1b[?62;22c") && !says_sixel("\x1b[?4c") && !says_sixel("")
+}

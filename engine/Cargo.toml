@@ -1,0 +1,25 @@
+[package]
+name = "torflix-engine"
+version = "0.1.0"
+edition = "2021"
+description = "The parts of torflix that Blood links in: the rqbit torrent engine and a few things each system does its own way"
+license = "MIT"
+publish = false
+
+[lib]
+name = "torflix_engine"
+crate-type = ["staticlib"]
+
+[dependencies]
+anyhow = "1"
+librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls", "http-api", "http-api-client", "tracing-subscriber-utils"] }
+librqbit-dualstack-sockets = "0.7"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "time"] }
+
+[profile.release]
+lto = "thin"
+opt-level = "s"
+strip = "debuginfo"

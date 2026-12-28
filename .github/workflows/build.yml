@@ -1,0 +1,113 @@
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD: 0.0.23
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, blood: linux-x86_64.tar.gz, name: linux-x64, exe: torflix-blood }
+          - { os: macos-15, blood: macos-arm64.tar.gz, name: macos-arm64, exe: torflix-blood }
+          - { os: windows-2025, blood: windows-x86_64.zip, name: windows-x64, exe: torflix-blood.exe }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/dl" "$RUNNER_TEMP/blood"
+          cd "$RUNNER_TEMP/dl"
+          f="blood-$BLOOD-${{ matrix.blood }}"
+          gh release download "v$BLOOD" -R anomalyco/blood -p "$f" -p SHA256SUMS.txt
+          grep -F "$f" SHA256SUMS.txt > want.txt
+          if command -v sha256sum >/dev/null; then sha256sum -c want.txt; else shasum -a 256 -c want.txt; fi
+          case "$f" in *.zip) 7z x -y -o"$RUNNER_TEMP/blood" "$f" >/dev/null ;; *) tar xzf "$f" -C "$RUNNER_TEMP/blood" ;; esac
+          exe=$(find "$RUNNER_TEMP/blood" -type f \( -name blood -o -name blood.exe \) | head -1)
+          test -n "$exe"
+          if command -v cygpath >/dev/null; then cygpath -w "$(dirname "$exe")" >> "$GITHUB_PATH"; else dirname "$exe" >> "$GITHUB_PATH"; fi
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            engine/target
+          key: engine-${{ matrix.name }}-${{ hashFiles('engine/**/*.rs', 'engine/Cargo.*') }}
+          restore-keys: engine-${{ matrix.name }}-
+
+      - name: Build the engine
+        run: |
+          (cd engine && CARGO_TARGET_DIR="$PWD/target" cargo rustc --release --locked --lib -- --print native-static-libs)
+          sh engine/build.sh
+
+      - name: Check and test
+        run: |
+          clang --version
+          blood --version
+          blood check
+          blood test
+
+      - name: Build
+        run: |
+          blood build --release -o "${{ matrix.exe }}"
+          "./${{ matrix.exe }}" --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: torflix-blood-${{ matrix.name }}
+          path: |
+            ${{ matrix.exe }}
+            LICENSE
+            THIRD_PARTY_NOTICES.md
+
+  # Pushing a tag like v0.1.0 publishes the binaries as a GitHub release.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag against the version
+        run: grep -qF "version: \"${GITHUB_REF_NAME#v}\"" package.blood
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dl
+
+      - name: Pack
+        run: |
+          set -e
+          mkdir out
+          cd dl
+          for d in torflix-blood-*; do
+            case "$d" in
+              *windows*) (cd "$d" && zip -q "../../out/$d.zip" *) ;;
+              *) chmod +x "$d/torflix-blood"; tar czf "../out/$d.tar.gz" -C "$d" . ;;
+            esac
+          done
+          cd ../out
+          sha256sum * > SHA256SUMS.txt
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" out/* --verify-tag --title "torflix-blood $GITHUB_REF_NAME" --generate-notes

@@ -1,0 +1,395 @@
+/// Which key does what, screen by screen.
+namespace torflix
+
+priv fn pop_char(mut s: str) {
+    if s.len() == 0 { return }
+    let at = s.len() - 1
+    // Back to the first byte of the last character.
+    while at > 0 && s.byte(at) >= 128 && s.byte(at) < 192 { at -= 1 }
+    s = s[..at].clone()
+}
+
+/// Typing into `s`: true when the key was one that edits.
+priv fn edit(mut s: str, code: u32, mods: u8) -> bool {
+    if code == terminal.KEY_BACKSPACE { pop_char(mut s); return true }
+    if mods & terminal.MOD_CTRL != 0 { if code == 'u' { s = ""; return true } else { return false } }
+    if mods & terminal.MOD_ALT != 0 || code < 32 || !types(code) { return false }
+    std.text.push_scalar(mut s, code)
+    true
+}
+
+/// A character, rather than an arrow or function key.
+priv fn types(code: u32) -> bool {
+    for k in [terminal.KEY_TAB, terminal.KEY_ENTER, terminal.KEY_ESCAPE, terminal.KEY_BACKSPACE, terminal.KEY_DELETE, terminal.KEY_LEFT, terminal.KEY_RIGHT, terminal.KEY_UP, terminal.KEY_DOWN, terminal.KEY_PAGE_UP, terminal.KEY_PAGE_DOWN, terminal.KEY_HOME, terminal.KEY_END] {
+        if code == k { return false }
+    }
+    code != 127 && code < 0x110000 && !(code >= 0xe000 && code < 0xf900)
+}
+
+pub fn App.paste(mut a: App, text: str) {
+    let line = squeeze(text)
+    match a.screen {
+        .Input => a.input.push(line)
+        .Home => { a.typing = true; a.query.push(line) }
+        .Results => if a.filtering { a.hits_filter.push(line); a.hits_cursor = 0 }
+        .Tv => if a.tv_filtering { a.tv_filter.push(line); a.tv_cursor = 0 }
+        _ => ()
+    }
+}
+
+/// How far a key moves a cursor, or none when it isn't a moving key.
+priv fn motion(code: u32) -> Option<i64> {
+    if code == terminal.KEY_UP || code == 'k' { return .Some(-1) }
+    if code == terminal.KEY_DOWN || code == 'j' { return .Some(1) }
+    if code == terminal.KEY_PAGE_UP { return .Some(-10) }
+    if code == terminal.KEY_PAGE_DOWN { return .Some(10) }
+    if code == terminal.KEY_HOME || code == 'g' { return .Some(-1_000_000_000) }
+    if code == terminal.KEY_END || code == 'G' { return .Some(1_000_000_000) }
+    .None
+}
+
+/// In a plain list, left and right move too.
+priv fn sideways(code: u32) -> Option<i64> {
+    if code == terminal.KEY_LEFT { .Some(-1) } else if code == terminal.KEY_RIGHT { .Some(1) } else { motion(code) }
+}
+
+pub fn App.key(mut a: App, code: u32, mods: u8) needs { std.sys.Fs, std.sys.Clock } {
+    let ctrl = mods & terminal.MOD_CTRL != 0
+    let enter = code == terminal.KEY_ENTER
+    let esc = code == terminal.KEY_ESCAPE
+    if a.help {
+        if motion(code) is .Some(n) { a.help_at = step(a.help_at, n, 40) } else { a.help = false; a.help_at = 0 }
+        return
+    }
+    if a.links.clone() is .Some(l) {
+        a.links = .None
+        for i in 0..l.items.len() {
+            let (kind, link) = l.items[i].clone()
+            if (enter && i == 0) || code == kind.key() { a.jobs.push(.Copy { text: link, what: kind.name() }); return }
+        }
+        return
+    }
+    let typing = match a.screen {
+        .Home => a.typing
+        .Results => a.filtering
+        .Tv => a.tv_filtering
+        .Input | .Folder | .Delete | .Quit => true
+        _ => false
+    }
+    if code == '?' && !typing { a.help = true; return }
+    let prompt = a.screen == Screen.Input || a.screen == Screen.Folder || a.screen == Screen.Delete || a.screen == Screen.Quit
+    if a.up_next.is_some() && !prompt && mods == 0 {
+        if enter { a.follow(); return }
+        if esc { a.up_next = .None; a.status = "next episode called off"; return }
+    }
+    if ctrl && !prompt {
+        // Only terminals with the kitty protocol tell these from backspace and
+        // enter; H and J do the same everywhere.
+        if code == 'h' || code == terminal.KEY_BACKSPACE { a.open_history(); return }
+        if code == 'j' || enter { a.screen = .Torrents; return }
+        if code == 'p' && a.screen == Screen.Home {
+            a.config.search_catalog = !a.config.search_catalog
+            a.config.save(a.dirs)
+            a.status = "the search box finds ${if a.config.search_catalog { "titles" } else { "torrents" }}"
+            return
+        }
+    }
+    if !typing && !ctrl {
+        if (code == '/' && a.screen != Screen.Tv) || code == ':' {
+            // From the results, the search they came from, to change.
+            a.query = if code == ':' { "/" } else if a.screen == Screen.Results { a.hits_query.clone() } else { "" }
+            a.preview = .None
+            a.typing = true
+            a.screen = .Home
+            return
+        }
+        if code == 'q' { a.ask_quit(); return }
+        if code == 'H' { a.open_history(); return }
+        if code == 'J' { a.screen = .Torrents; return }
+        if code >= '1' && code <= '6' { a.open_tab((code - '1').to_u64()); return }
+    }
+    match a.screen {
+        .Home => if a.typing { a.key_search(code, mods) } else { a.key_home(code) }
+        .Discover => a.key_discover(code)
+        .Title => a.key_title(code)
+        .Results => a.key_results(code, mods)
+        .Torrents => a.key_torrents(code)
+        .Files => a.key_files(code)
+        .History => a.key_history(code)
+        .Tv => a.key_tv(code, mods)
+        .Addons => a.key_addons(code)
+        .Settings => {
+            if esc || code == 'h' { a.screen = .Home }
+            else if enter || code == terminal.KEY_RIGHT || code == ' ' || code == 'l' { a.change_setting(true) }
+            else if code == terminal.KEY_LEFT { a.change_setting(false) }
+            else if motion(code) is .Some(n) { a.setting_cursor = step(a.setting_cursor, n, SETTINGS) }
+        }
+        .Input => {
+            if esc { a.screen = a.back; a.pending = .None }
+            else if enter { a.submit_input() }
+            else { let _ = edit(mut a.input, code, mods) }
+        }
+        .Folder => a.key_folder(code)
+        .Delete => {
+            if code == terminal.KEY_UP || code == 'k' { a.delete_choice = step(a.delete_choice, -1, 3) }
+            else if code == terminal.KEY_DOWN || code == 'j' { a.delete_choice = step(a.delete_choice, 1, 3) }
+            else if enter { a.delete(a.delete_choice) }
+            else if code == 'y' || code == 'Y' { a.delete(0) }
+            else if code == 'd' || code == 'D' { a.delete(1) }
+            else { a.screen = .Torrents }
+        }
+        .Quit => {
+            if code == 'y' || code == 'Y' { a.keep_downloading = true; a.quit = true }
+            else if code == 'n' || code == 'N' { a.quit = true }
+            else if esc { a.screen = a.back }
+        }
+    }
+}
+
+priv fn App.delete(mut a: App, choice: u64) {
+    a.screen = .Torrents
+    let .Some(t) = a.picked_torrent() else { return }
+    if choice == 0 { a.jobs.push(.Engine { path: "/torrents/${t.id}/forget", done: "removed ${t.name}, files kept" }) }
+    if choice == 1 { a.jobs.push(.Engine { path: "/torrents/${t.id}/delete", done: "deleted ${t.name}" }) }
+}
+
+priv fn App.key_home(mut a: App, code: u32) needs { std.sys.Fs, std.sys.Clock } {
+    if code == terminal.KEY_TAB { a.load_home(a.home_index + 1, false); return }
+    if code == terminal.KEY_ENTER || code == 'l' { if a.home.picked() is .Some(t) { a.open_title(t) }; return }
+    if code == 'f' { a.star(); return }
+    if code == 'd' || code == 'D' { a.want_download(code == 'D'); return }
+    if sideways(code) is .Some(n) {
+        // Up off the top goes to the search box.
+        if n == -1 && a.home.cursor == 0 { a.typing = true; return }
+        a.home.cursor = step(a.home.cursor, n, a.home.len())
+    }
+}
+
+priv fn App.key_search(mut a: App, code: u32, mods: u8) needs { std.sys.Fs, std.sys.Clock } {
+    if code == terminal.KEY_DOWN { a.typing = false; return }
+    if code == terminal.KEY_ESCAPE { if a.query.len() > 0 { a.query = "" } else { a.typing = false }; return }
+    if code == terminal.KEY_TAB {
+        match complete_command(a.query) { .Some(done) => a.query = done, .None => a.typing = false }
+        return
+    }
+    if code == terminal.KEY_ENTER {
+        let q = a.query.trim()
+        if q.starts_with("/") { a.run_command(q) }
+        else if q.len() == 0 { a.typing = false }
+        else if a.config.search_catalog { a.search_titles(q) }
+        else { a.search_torrents(q) }
+        return
+    }
+    let _ = edit(mut a.query, code, mods)
+}
+
+priv fn App.key_discover(mut a: App, code: u32) needs { std.sys.Fs, std.sys.Clock } {
+    if code == terminal.KEY_ESCAPE || code == 'h' { a.screen = .Home; return }
+    if code == terminal.KEY_ENTER || code == 'l' { if a.found.picked() is .Some(t) { a.open_title(t) }; return }
+    if code == 'f' { a.star(); return }
+    if code == 'd' || code == 'D' { a.want_download(code == 'D'); return }
+    if code == 'b' || code == terminal.KEY_TAB { if a.browse_index is .Some(i) { a.open_browse(i + 1) }; return }
+    if sideways(code) is .Some(n) { a.found.cursor = step(a.found.cursor, n, a.found.len()) }
+}
+
+priv fn App.key_title(mut a: App, code: u32) needs { std.sys.Fs, std.sys.Clock } {
+    if code == terminal.KEY_ESCAPE || code == 'h' || code == terminal.KEY_BACKSPACE { a.title_back(); return }
+    if code == terminal.KEY_ENTER || code == 'l' { a.title_enter(); return }
+    if code == 'f' { a.star(); return }
+    if code == 'd' || code == 'D' { a.want_download(code == 'D'); return }
+    if code == 'S' { a.season_pack(); return }
+    if code == 'r' { a.retry_streams(); return }
+    if code == 'm' { a.show_links(); return }
+    let .Some(o) = a.open.clone() else { return }
+    if code == 't' {
+        let (s, e) = o.picked ?? (0, 0)
+        a.search_torrents(if o.title.is_series() && s == 0 { o.title.name.clone() } else { indexer_query(o.title, s, e) })
+        return
+    }
+    if code == terminal.KEY_TAB || code == terminal.KEY_RIGHT { if o.title.is_series() && o.picked.is_some() { a.show_streams(true) }; return }
+    if code == terminal.KEY_LEFT { if o.title.is_series() { a.show_streams(false) }; return }
+    if motion(code) is .Some(n) {
+        let times = if n < 0 { -n } else { n }
+        for _ in 0..std.num.min(times, 5000) { o.move_by(n > 0) }
+        a.open = .Some(o)
+    }
+}
+
+priv fn App.key_results(mut a: App, code: u32, mods: u8) needs { std.sys.Fs, std.sys.Clock } {
+    if a.filtering {
+        if code == terminal.KEY_ENTER || code == '/' { a.filtering = false }
+        else if code == terminal.KEY_ESCAPE { a.filtering = false; a.hits_filter = ""; a.hits_cursor = 0 }
+        else if edit(mut a.hits_filter, code, mods) { a.hits_cursor = 0 }
+        return
+    }
+    if code == 'f' && mods & terminal.MOD_CTRL != 0 { a.filtering = true; return }
+    if code == 'm' { a.show_links(); return }
+    if code == 'd' || code == 'D' { a.want_download(code == 'D'); return }
+    if a.preview.clone() is .Some(p) {
+        if code == terminal.KEY_ESCAPE || code == 'f' || code == 'h' { a.preview = .None; return }
+        let files = p.sorted()
+        if code == terminal.KEY_ENTER || code == 'l' {
+            if p.cursor < files.len() {
+                a.preview = .None
+                a.play_target(p.hit.target(), "${p.hit.title}: ${leaf(files[p.cursor].1.name)}", .Some(files[p.cursor].0))
+            }
+            return
+        }
+        if code == 'o' { p.by_size = !p.by_size; p.cursor = 0 }
+        else if motion(code) is .Some(n) { p.cursor = step(p.cursor, n, files.len()) }
+        a.preview = .Some(p)
+        return
+    }
+    if code == terminal.KEY_ESCAPE || code == 'h' { a.screen = if a.open.is_some() { Screen.Title } else { Screen.Home }; return }
+    if code == 's' { a.query = ""; a.typing = true; a.screen = .Home; return }
+    if code == 'f' { a.open_preview(); return }
+    if code == 'o' {
+        a.hits_sort = match a.hits_sort { .Seeders => SortBy.Name, .Name => SortBy.Size, .Size => SortBy.Seeders }
+        a.hits_cursor = 0
+        return
+    }
+    if code == terminal.KEY_ENTER || code == 'l' { if a.picked_hit() is .Some(h) { a.play_target(h.target(), h.title, .None) }; return }
+    if motion(code) is .Some(n) { a.hits_cursor = step(a.hits_cursor, n, a.shown_hits().len()) }
+}
+
+priv fn App.key_torrents(mut a: App, code: u32) needs { std.sys.Fs, std.sys.Clock } {
+    if code == terminal.KEY_ESCAPE || code == 'h' { a.screen = .Home; return }
+    if code == 's' { a.query = ""; a.typing = true; a.screen = .Home; return }
+    if code == terminal.KEY_TAB { a.open_history(); return }
+    if code == 'a' { a.ask_input(.Torrent, ""); return }
+    if code == 'Q' { a.quit = true; return }
+    if code == 'm' { a.history = load_history(a.dirs); a.show_links(); return }
+    if motion(code) is .Some(n) { a.torrent_cursor = step(a.torrent_cursor, n, a.torrents.len()); return }
+    let .Some(t) = a.picked_torrent() else { return }
+    if code == terminal.KEY_ENTER || code == 'l' { a.files_of = t.id; a.file_cursor = main_file(t.files, .None) ?? 0; a.screen = .Files }
+    else if code == 'p' { a.start(t.name, .Playlist { id: t.id }, .None, .None) }
+    else if code == ' ' {
+        let paused = t.state == "paused"
+        a.jobs.push(.Engine { path: "/torrents/${t.id}/${if paused { "start" } else { "pause" }}", done: "${if paused { "resumed" } else { "paused" }} ${t.name}" })
+    }
+    else if code == 'd' || code == 'D' || code == 'x' { a.delete_choice = if code == 'D' { 1 } else { 0 }; a.screen = .Delete }
+}
+
+priv fn App.key_files(mut a: App, code: u32) {
+    let .Some(t) = a.files_torrent() else { a.screen = .Torrents; return }
+    if code == terminal.KEY_ESCAPE || code == 'h' || code == terminal.KEY_BACKSPACE { a.screen = .Torrents }
+    else if code == 'p' { a.start(t.name, .Playlist { id: t.id }, .None, .None) }
+    else if (code == terminal.KEY_ENTER || code == 'l') && a.file_cursor < t.files.len() {
+        a.start(leaf(t.files[a.file_cursor].name), .Added { id: t.id, hash: t.info_hash.clone(), file: a.file_cursor }, .None, .None)
+    }
+    else if motion(code) is .Some(n) { a.file_cursor = step(a.file_cursor, n, t.files.len()) }
+}
+
+priv fn App.key_history(mut a: App, code: u32) needs { std.sys.Fs, std.sys.Clock } {
+    if code == terminal.KEY_ESCAPE || code == 'h' || code == 's' || code == terminal.KEY_TAB { a.screen = .Home; return }
+    if code == 'd' || code == 'D' { a.want_download(code == 'D'); return }
+    if code == 'm' { a.show_links(); return }
+    if motion(code) is .Some(n) { a.history_cursor = step(a.history_cursor, n, a.history.len()); return }
+    if a.history_cursor >= a.history.len() { return }
+    if code == terminal.KEY_ENTER || code == 'l' {
+        let e = a.history[a.history_cursor].clone()
+        a.play_target(e.target, e.title, .None)
+        a.history_cursor = 0
+    } else if code == 'x' || code == terminal.KEY_DELETE {
+        let _ = a.history.remove(a.history_cursor) ?? return
+        save_history(a.dirs, a.history)
+        a.history_cursor = step(a.history_cursor, 0, a.history.len())
+    }
+}
+
+priv fn App.key_tv(mut a: App, code: u32, mods: u8) needs { std.sys.Fs, std.sys.Clock } {
+    if a.tv_filtering {
+        if code == terminal.KEY_ENTER { a.tv_filtering = false }
+        else if code == terminal.KEY_ESCAPE { a.tv_filtering = false; a.tv_filter = ""; a.tv_cursor = 0 }
+        else if edit(mut a.tv_filter, code, mods) { a.tv_cursor = 0 }
+        return
+    }
+    if code == 'a' { a.ask_input(.Playlist, ""); return }
+    if a.tv_manage {
+        if code == terminal.KEY_ESCAPE || code == 'm' || code == 'h' { a.tv_manage = false }
+        else if (code == 'x' || code == terminal.KEY_DELETE) && a.playlist_cursor < a.config.tv_playlists.len() {
+            let _ = a.config.tv_playlists.remove(a.playlist_cursor) ?? return
+            a.config.save(a.dirs)
+            a.playlist_cursor = step(a.playlist_cursor, 0, a.config.tv_playlists.len())
+            a.load_tv()
+        }
+        else if motion(code) is .Some(n) { a.playlist_cursor = step(a.playlist_cursor, n, a.config.tv_playlists.len()) }
+        return
+    }
+    if code == terminal.KEY_ESCAPE || code == 'h' { a.screen = .Home }
+    else if code == '/' { a.tv_filtering = true }
+    else if code == 'm' { a.tv_manage = true }
+    else if code == 'r' { a.load_tv() }
+    else if code == terminal.KEY_ENTER || code == 'l' {
+        if a.picked_channel() is .Some(c) { a.start(c.name, .Url { url: c.url.clone(), headers: [] }, .None, .None) }
+    }
+    else if motion(code) is .Some(n) {
+        let shown = match a.channels { .Ready(v) => filter_channels(v, a.tv_filter).len(), _ => 0 }
+        a.tv_cursor = step(a.tv_cursor, n, shown)
+    }
+}
+
+priv fn App.key_addons(mut a: App, code: u32) needs { std.sys.Fs } {
+    if code == terminal.KEY_ESCAPE || code == 'h' { a.screen = .Home; return }
+    if code == 'a' { a.ask_input(.Addon, ""); return }
+    if motion(code) is .Some(n) { a.addon_cursor = step(a.addon_cursor, n, a.addons.len()); return }
+    if a.addon_cursor >= a.addons.len() { return }
+    let i = a.addon_cursor
+    let toggle = code == ' ' || code == terminal.KEY_ENTER
+    let remove = code == 'x' || code == terminal.KEY_DELETE
+    if !toggle && !remove { return }
+    if a.addons[i].is_core() { a.status = "Cinemeta powers search and details, so it stays"; return }
+    if toggle {
+        a.addons[i].enabled = !a.addons[i].enabled
+        a.status = "${a.addons[i].name} ${if a.addons[i].enabled { "on" } else { "off" }}"
+    } else {
+        a.status = "removed ${a.addons[i].name}"
+        let _ = a.addons.remove(i) ?? return
+        a.addon_cursor = step(i, 0, a.addons.len())
+    }
+    save_addons(a.dirs, a.addons)
+}
+
+priv fn App.key_folder(mut a: App, code: u32) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(p) = a.picker.clone() else { a.screen = a.back; return }
+    let back = code == 'h' || code == terminal.KEY_LEFT || code == terminal.KEY_BACKSPACE
+    if code == terminal.KEY_ESCAPE || code == 'q' || (back && !p.browsing) {
+        if p.browsing { p.home(); a.picker = .Some(p); return }
+        a.picker = .None
+        a.pending = .None
+        a.screen = a.back
+        return
+    }
+    if code == 't' { a.type_folder(p.target()); return }
+    if p.browsing && (code == 'd' || code == ' ') { a.take_folder(p.dir); return }
+    if code == terminal.KEY_ENTER || code == 'l' || code == terminal.KEY_RIGHT {
+        match p.enter() {
+            .Folder(x) => { a.take_folder(x); return }
+            .Typed => { a.type_folder(p.dir); return }
+            .Nothing => ()
+        }
+    }
+    else if back { p.up() }
+    else if motion(code) is .Some(n) { p.selected = step(p.selected, n, p.rows.len()) }
+    a.picker = .Some(p)
+}
+
+priv fn App.type_folder(mut a: App, dir: str) {
+    let name = match a.pending { .Some(x) => safe_dir_name(x.label), .None => "" }
+    a.picker = .None
+    a.screen = a.back
+    a.ask_input(.DownloadTo, std.path.join(dir, name))
+}
+
+/// The tabs along the top, in `TABS` order.
+priv fn App.open_tab(mut a: App, i: u64) needs { std.sys.Fs, std.sys.Clock } {
+    a.preview = .None
+    match i {
+        0 => { a.screen = .Home; a.typing = false }
+        1 => a.screen = .Torrents
+        2 => a.open_history()
+        3 => a.run_command("/tv")
+        4 => a.screen = .Addons
+        _ => a.screen = .Settings
+    }
+}

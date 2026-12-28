@@ -1,0 +1,95 @@
+/// Slash commands typed into the home search box.
+namespace torflix
+
+@derive(Copy, Eq)
+pub enum Command { Browse, Favorites, History, Downloads, Tidy, Watchlist, Sync, Tv, Addons, Settings, Help, Quit }
+
+pub const COMMANDS: [Command; 12] = [
+    Command.Browse, Command.Favorites, Command.History, Command.Downloads, Command.Tidy, Command.Watchlist,
+    Command.Sync, Command.Tv, Command.Addons, Command.Settings, Command.Help, Command.Quit,
+]
+
+pub fn Command.name(c: Command) -> str {
+    match c {
+        .Browse => "/browse"
+        .Favorites => "/favorites"
+        .History => "/history"
+        .Downloads => "/downloads"
+        .Tidy => "/tidy"
+        .Watchlist => "/letterboxd"
+        .Sync => "/sync"
+        .Tv => "/tv"
+        .Addons => "/addons"
+        .Settings => "/settings"
+        .Help => "/help"
+        .Quit => "/quit"
+    }
+}
+
+pub fn Command.description(c: Command) -> str {
+    match c {
+        .Browse => "popular and top-rated movies & series"
+        .Favorites => "your favorite titles"
+        .History => "everything you've watched or downloaded"
+        .Downloads => "torrents in progress"
+        .Tidy => "give finished downloads sitting loose their own folder"
+        .Watchlist => "/letterboxd <username> shows that watchlist on the home row"
+        .Sync => "fetch your Letterboxd watchlist again"
+        .Tv => "live TV from M3U playlists"
+        .Addons => "manage Stremio addons (streams, subtitles)"
+        .Settings => "player, subtitles, download folder"
+        .Help => "keyboard shortcuts"
+        .Quit => "exit torflix"
+    }
+}
+
+pub fn parse_command(input: str) -> Option<Command> {
+    let parts = std.text.split_whitespace(input)
+    if parts.is_empty() { return .None }
+    let w = std.text.lower(parts[0])
+    for c in COMMANDS {
+        if c.name() == w { return .Some(c) }
+    }
+    match w {
+        "/discover" => .Some(.Browse)
+        "/favourites" | "/fav" => .Some(.Favorites)
+        "/dl" => .Some(.Downloads)
+        "/organize" | "/organise" => .Some(.Tidy)
+        "/watchlist" | "/lb" => .Some(.Watchlist)
+        "/refresh" => .Some(.Sync)
+        "/live" => .Some(.Tv)
+        "/addon" => .Some(.Addons)
+        "/config" | "/prefs" => .Some(.Settings)
+        "/?" => .Some(.Help)
+        "/exit" | "/q" => .Some(.Quit)
+        _ => .None
+    }
+}
+
+/// Commands matching what's typed so far.
+pub fn suggest_commands(input: str) -> Vec<Command> {
+    let out: Vec<Command> = []
+    let typed = std.text.lower(input)
+    if !typed.starts_with("/") || has(typed, " ") { return out }
+    for c in COMMANDS {
+        if c.name().starts_with(typed) { out.push(c) }
+    }
+    out
+}
+
+/// What Tab turns the typed command into: as far as every match agrees, or
+/// the first match when they agree no further than what's typed.
+pub fn complete_command(input: str) -> Option<str> {
+    let found = suggest_commands(input)
+    if found.is_empty() { return .None }
+    let first = found[0].name()
+    let n = first.len()
+    for c in found {
+        let name = c.name()
+        let k: u64 = 0
+        while k < n && k < name.len() && name.byte(k) == first.byte(k) { k += 1 }
+        n = k
+    }
+    if found.len() > 1 && n > input.len() { return .Some(first[..n].clone()) }
+    .Some(if found[0] == .Watchlist { "$first " } else { first })
+}
