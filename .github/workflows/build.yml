@@ -60,6 +60,7 @@ jobs:
         run: |
           clang --version
           blood --version
+          blood pkg fetch
           blood check
           blood test
 

@@ -37,6 +37,7 @@ hasn't been run there yet.
 ## Build and run
 
     sh engine/build.sh                    # once, and after changing engine/
+    blood pkg fetch                       # once, for the Blood packages
     blood build --release -o torflix-blood
     ./torflix-blood
     ./torflix-blood 'magnet:?xt=...'      # play something straight away
