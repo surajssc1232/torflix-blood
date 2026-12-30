@@ -289,10 +289,16 @@ test "ratings show as numbers, each with its name beside it" {
         a.tomatoes.insert("tt0", Tomato { percent: 93, audience: 48 })
         a.tomatoes.insert("tt1", Tomato {})
         let seen = painted(a, 140, 40)
-        assert has(seen, "3.5       93%        48%") && has(seen, "Letterboxd") && has(seen, "Rotten Tomatoes critics") && has(seen, "Rotten Tomatoes audience") && !has(seen, "-1%") && !has(seen, "-2%") && !has(seen, "★")
-        // With room, both of Rotten Tomatoes' share a line and the name.
-        let roomy = painted(a, 200, 40)
-        assert has(roomy, "critics") && has(roomy, "audience · Rotten Tomatoes") && !has(roomy, "Rotten Tomatoes critics")
+        assert has(seen, "3.5       93%        48%") && !has(seen, "-1%") && !has(seen, "-2%") && !has(seen, "★")
+        // All on one line, whatever the width.
+        for w in [120u16, 140, 160, 200] {
+            let found = false
+            for line in painted(a, w, 40).split("\n") {
+                if line.contains("3.5  Letterboxd") { found = true; assert line.contains("93%") && line.contains("48%") }
+            }
+            assert found
+        }
+        assert has(painted(a, 200, 40), "3.5  Letterboxd   93%  critics   48%  audience")
     }
 }
 

@@ -72,36 +72,33 @@ priv fn critics_ink(n: i64) -> Ink { if n >= 60 { .Tomato } else { .Muted } }
 priv fn audience_ink(n: i64) -> Ink { if n >= 60 { .Popcorn } else { .Muted } }
 priv fn score_text(n: i64) -> str { if n >= 0 { "$n%" } else { "" } }
 
-/// The ratings with their names, on as few lines as they fit.
-priv fn rating_lines(a: App, id: str, w: u64) -> Vec<Vec<Bit>> {
-    let all: Vec<Vec<Bit>> = []
+/// The ratings side by side, always on one line: the names shorten, then go,
+/// as the panel narrows.
+priv fn rating_line(a: App, id: str, w: u64) -> Vec<Bit> {
     let score = a.score(id)
-    if score > 0.0 { all.push([chip(fixed(score, 1), .Good), muted(" Letterboxd")]) }
     let n = a.tomatoes.get(id) ?? Tomato {}
-    let both: Vec<Bit> = [chip(score_text(n.percent), critics_ink(n.percent)), muted(" critics  "), chip(score_text(n.audience), audience_ink(n.audience)), muted(" audience · Rotten Tomatoes")]
-    let room: u64 = 0
-    for b in both { room += wide(b.text) }
-    // Side by side under one name, unless the panel is too narrow for it.
-    let paired = n.percent >= 0 && n.audience >= 0 && room <= w
-    if paired { all.push(both) }
-    if !paired && n.percent >= 0 { all.push([chip(score_text(n.percent), critics_ink(n.percent)), muted(" Rotten Tomatoes critics")]) }
-    if !paired && n.audience >= 0 { all.push([chip(score_text(n.audience), audience_ink(n.audience)), muted(" Rotten Tomatoes audience")]) }
-    let out: Vec<Vec<Bit>> = []
-    let used: u64 = 0
-    for one in all {
-        let long: u64 = 0
-        for b in one { long += wide(b.text) }
-        if out.len() > 0 && used + 3 + long <= w {
-            let last = out.len() - 1
-            out[last].push(plain("   "))
-            for b in one { out[last].push(b.clone()) }
-            used += 3 + long
-        } else {
-            out.push(one.clone())
-            used = long
+    let line: Vec<Bit> = []
+    for (letterboxd, critics, audience, site, gap) in [
+        (" Letterboxd", " critics", " audience", " · Rotten Tomatoes", "   ")
+        (" Letterboxd", " critics", " audience", "", "  ")
+        (" Letterboxd", "", "", " RT", "  ")
+        ("", "", "", "", " ")
+    ] {
+        line = []
+        if score > 0.0 { line.push(chip(fixed(score, 1), .Good)); line.push(muted(letterboxd)) }
+        if n.percent >= 0 {
+            if line.len() > 0 { line.push(plain(gap)) }
+            line.push(chip(score_text(n.percent), critics_ink(n.percent)))
+            line.push(muted(if n.audience >= 0 { critics } else { "$critics$site" }))
         }
+        if n.audience >= 0 {
+            if line.len() > 0 { line.push(plain(gap)) }
+            line.push(chip(score_text(n.audience), audience_ink(n.audience)))
+            line.push(muted("$audience$site"))
+        }
+        if bits_wide(line) <= w { break }
     }
-    out
+    line
 }
 
 // Along the top and the bottom
@@ -356,8 +353,8 @@ priv fn title_card(a: App, o: OpenTitle, w: u64, most: u64) -> Vec<Vec<Bit>> {
         facts.push(join(g, ", "))
     }
     let out: Vec<Vec<Bit>> = [[plain(join(facts, " · "))]]
-    let scores = rating_lines(a, o.title.id, w)
-    if !scores.is_empty() { if most >= 8 { out.push([]) }; out.append_move(scores) }
+    let scores = rating_line(a, o.title.id, w)
+    if !scores.is_empty() { if most >= 8 { out.push([]) }; out.push(scores) }
     if most >= 8 { out.push([]) }
     for (what, who) in [("with ", d.cast.clone()), ("by   ", d.director.clone())] {
         if who.is_empty() || out.len() >= most { continue }
@@ -753,8 +750,8 @@ priv fn title_side(a: App, t: Title, w: u64, h: u64) -> (str, Vec<Vec<Bit>>) {
         facts.push(join(g, ", "))
     }
     if !facts.is_empty() { out.push([muted(join(facts, " · "))]) }
-    let scores = rating_lines(a, t.id, w)
-    if !scores.is_empty() { out.push([]); out.append_move(scores) }
+    let scores = rating_line(a, t.id, w)
+    if !scores.is_empty() { out.push([]); out.push(scores) }
     if t.about.trim().len() > 0 && h > out.len() + 2 {
         out.push([])
         for l in wrapped_to(t.about, w, h - out.len()) { out.push([plain(l)]) }
