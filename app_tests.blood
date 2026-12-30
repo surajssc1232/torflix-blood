@@ -295,15 +295,21 @@ test "ratings show as numbers, each with its name beside it" {
         a.tomatoes.insert("tt1", Tomato {})
         let seen = painted(a, 140, 40)
         assert has(seen, "3.5       93%        48%") && !has(seen, "-1%") && !has(seen, "-2%") && !has(seen, "★")
-        // All on one line, whatever the width.
-        for w in [120u16, 140, 160, 200] {
+        // Rotten Tomatoes' two make a column to the right of Letterboxd's.
+        for w in [110u16, 120, 140, 160, 200] {
+            let lines = painted(a, w, 40).split("\n")
             let found = false
-            for line in painted(a, w, 40).split("\n") {
-                if line.contains("3.5  Letterboxd") { found = true; assert line.contains("93%") && line.contains("48%") }
+            for i in 1..lines.len() {
+                if !lines[i - 1].contains("3.5  Letterboxd") { continue }
+                found = true
+                let first = lines[i - 1].split("Letterboxd")
+                let second = lines[i].split("48% ")
+                assert first[first.len() - 1].contains("93%") && first[first.len() - 1].contains("critics") && second[second.len() - 1].contains("audience")
             }
             assert found
         }
-        assert has(painted(a, 200, 40), "3.5  Letterboxd   93%  critics   48%  audience")
+        let roomy = painted(a, 200, 40)
+        assert has(roomy, "93%  Rotten Tomatoes critics") && has(roomy, "48%  Rotten Tomatoes audience")
     }
 }
 
