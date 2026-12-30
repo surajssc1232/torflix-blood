@@ -458,7 +458,7 @@ priv fn App.record(mut a: App, title: str, target: str, dest: str) needs { std.s
     save_history(a.dirs, a.history)
 }
 
-pub fn App.start(mut a: App, label: str, source: Source, subs: Option<SubsFor>, next: Option<NextUp>) {
+pub fn App.start(mut a: App, label: str, source: Source, subs: Option<SubsFor>, next: Option<NextUp>, fullscreen: bool = false) {
     let player = a.player()
     if player.len() == 0 { a.status = "✗ no player found: install mpv or vlc"; return }
     a.gen += 1
@@ -468,7 +468,7 @@ pub fn App.start(mut a: App, label: str, source: Source, subs: Option<SubsFor>, 
     a.feed = ""
     a.playing = .Some(NowPlaying { gen: a.gen, title: label.clone(), since: a.now })
     a.status = ""
-    a.plays.push(Play { gen: a.gen, label: label.clone(), source: source.clone(), player, subs: subs.clone() })
+    a.plays.push(Play { gen: a.gen, label: label.clone(), source: source.clone(), player, subs: subs.clone(), fullscreen })
 }
 
 /// Without a player there is nothing to stream to, so download it for good.
@@ -488,7 +488,8 @@ pub fn App.play_target(mut a: App, target: str, label: str, file: Option<u64>) n
     else { a.start(label, .Url { url: target.clone(), headers: [] }, .None, .None) }
 }
 
-priv fn App.play_found(mut a: App, t: Title, season: u64, episode: u64, s: Stream, label: str, seasons: Vec<Season>) needs { std.sys.Fs, std.sys.Clock } {
+/// `fullscreen` is for an episode that follows on by itself.
+priv fn App.play_found(mut a: App, t: Title, season: u64, episode: u64, s: Stream, label: str, seasons: Vec<Season>, fullscreen: bool = false) needs { std.sys.Fs, std.sys.Clock } {
     if s.is_torrent() && a.keep_instead(s.target(), label, s.file_idx, s.want) { return }
     // A pack plays from its first episode.
     let first = if t.is_series() && episode == 0 { 1 } else { episode }
@@ -501,7 +502,7 @@ priv fn App.play_found(mut a: App, t: Title, season: u64, episode: u64, s: Strea
     } else { .None }
     let source: Source = if s.is_torrent() { .Torrent { target: s.target(), file: s.file_idx, want: s.want } } else { .Url { url: s.url.clone(), headers: s.headers.clone() } }
     a.record(label, s.target(), "")
-    a.start(label, source, .Some(subs), next)
+    a.start(label, source, .Some(subs), next, fullscreen)
 }
 
 pub fn App.play_stream(mut a: App) needs { std.sys.Fs, std.sys.Clock } {
@@ -920,7 +921,7 @@ pub fn App.receive(mut a: App, move msg: Msg) needs { std.sys.Fs, std.sys.Clock 
                     a.following = .None
                     let name = n.episode.label(n.title.name)
                     match pick_next_stream(streams, n.hash, n.quality) {
-                        .Some(s) => a.play_found(n.title, n.episode.season, n.episode.number, s, name, n.seasons)
+                        .Some(s) => a.play_found(n.title, n.episode.season, n.episode.number, s, name, n.seasons, true)
                         .None => a.status = "✗ no stream found for $name"
                     }
                 }

@@ -100,6 +100,7 @@ pub struct Play {
     pub source: Source
     pub player: str
     pub subs: Option<SubsFor> = .None
+    pub fullscreen: bool = false
 }
 
 pub struct PlayArgs {
@@ -110,6 +111,7 @@ pub struct PlayArgs {
     pub headers: Vec<(str, str)> = []
     pub socket: str = ""
     pub tracking: Vec<str> = []
+    pub fullscreen: bool = false
 }
 
 pub fn is_mpv(player: str) -> bool { has(std.text.lower(leaf(first_word(player))), "mpv") }
@@ -137,6 +139,7 @@ pub fn player_command(player: str, a: PlayArgs) -> Vec<str> {
     if is_mpv(player) {
         // The stream is a plain file, so there is nothing for youtube-dl to find.
         out.push("--no-ytdl")
+        if a.fullscreen { out.push("--fullscreen") }
         if a.socket.len() > 0 { out.push("--input-ipc-server=${a.socket}") }
         out.push("--force-media-title=${a.title}")
         if a.start > 0 { out.push("--start=${a.start}") }
@@ -150,6 +153,7 @@ pub fn player_command(player: str, a: PlayArgs) -> Vec<str> {
         }
         if !fields.is_empty() { out.push("--http-header-fields=${join(fields, ",")}") }
     } else if has(std.text.lower(out[0]), "vlc") {
+        if a.fullscreen { out.push("--fullscreen") }
         // `--opt=value`: given a detached value VLC takes it for a second thing to play.
         if a.start > 0 { out.push("--start-time=${a.start}") }
         if a.subtitle.len() > 0 { out.push("--sub-file=${a.subtitle}") }
@@ -261,7 +265,7 @@ pub fn play(p: Play, d: Dirs, base: str, adds: std.sync.Channel<u64>, stop: std.
     let finished = false
     let held: Option<u64> = .None
     try {
-        let a = PlayArgs { url: "", title: p.label.clone() }
+        let a = PlayArgs { url: "", title: p.label.clone(), fullscreen: p.fullscreen }
         let key = ""
         let size: u64 = 0
         match p.source {

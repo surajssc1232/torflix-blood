@@ -54,6 +54,9 @@ test "each player gets its own flags" {
     assert join(player_command("mpv --fs", a), " ") == "mpv --fs --no-ytdl --input-ipc-server=/m.sock --force-media-title=T --start=65 --sub-file=/s.srt --user-agent=U --referrer=R --http-header-fields=Origin: O http://x/1"
     assert join(player_command("/usr/bin/vlc", a), " ") == "/usr/bin/vlc --start-time=65 --sub-file=/s.srt --http-user-agent=U --http-referrer=R --meta-title=T --no-one-instance --play-and-exit http://x/1"
     assert join(player_command("other", a), " ") == "other http://x/1"
+    let full = PlayArgs { url: "http://x/1", title: "T", fullscreen: true }
+    assert join(player_command("mpv", full), " ") == "mpv --no-ytdl --fullscreen --force-media-title=T http://x/1"
+    assert join(player_command("vlc", full), " ") == "vlc --fullscreen --meta-title=T --no-one-instance --play-and-exit http://x/1"
 }
 
 test "a ranked list keeps Letterboxd's order as scores come in, unrated last" {
@@ -130,6 +133,8 @@ test "an episode watched to the end lines up the next, from the same torrent" {
         assert a.plays.len() == 2
         let p = a.plays[1].clone()
         assert p.label == "Show S01E02 · Part 2"
+        // The one that follows by itself fills the screen.
+        assert p.fullscreen && !a.plays[0].fullscreen
         assert (p.source is .Torrent { file: .Some(1), .. })
     }
 }
